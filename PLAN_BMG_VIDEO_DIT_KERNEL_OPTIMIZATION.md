@@ -1,74 +1,74 @@
-# Arquitetura e plano de evolução retrocompatível do OmniXPU
+# Backward-Compatible OmniXPU Architecture and Evolution Plan
 
-**Escopo:** Intel LLM Scaler Omni, `omni_xpu_kernel`, integração ComfyUI e GPUs Intel XPU.  
-**Referência temporal:** 25 de novembro de 2026.  
-**Repositório de desenvolvimento:** [`wildersa/llm-scaler`](https://github.com/wildersa/llm-scaler).  
-**Caso inicial de investigação:** MiniMax H3, Arc Pro B70, Windows, geração de vídeo de 243 frames.
+**Scope:** Intel LLM Scaler Omni, `omni_xpu_kernel`, ComfyUI integration, and Intel XPU GPUs.  
+**Reference date:** November 25, 2026.  
+**Development repository:** [`wildersa/llm-scaler`](https://github.com/wildersa/llm-scaler).  
+**Initial investigation case:** MiniMax H3, Arc Pro B70, Windows, 243-frame video generation.
 
-## 1. Conclusão executiva
+## 1. Executive conclusion
 
-A arquitetura atual do Intel LLM Scaler Omni já separa adequadamente os kernels nativos, o despacho genérico de operadores, o gerenciamento de memória dinâmica e a integração com o ComfyUI. A estratégia de evolução deve preservar essas fronteiras, aproveitar as políticas de hardware e os mecanismos de especialização existentes e introduzir novas implementações apenas quando houver evidência de ganho ou necessidade de correção.
+The current Intel LLM Scaler Omni architecture already provides appropriate separation between native kernels, generic operator dispatch, dynamic memory management, and ComfyUI integration. The evolution strategy should preserve these boundaries, leverage existing hardware policies and specialization mechanisms, and introduce new implementations only when evidence demonstrates a benefit or a need for a fix.
 
-O objetivo é melhorar desempenho, estabilidade e eficiência de memória do `omni_xpu_kernel`, mantendo a compatibilidade com os modelos, versões e plataformas atualmente funcionais. O MiniMax H3 é um workload inicial exigente, não o limite arquitetural da solução. As melhorias devem beneficiar quaisquer consumidores que satisfaçam os mesmos contratos de execução.
+The objective is to improve the performance, stability, and memory efficiency of `omni_xpu_kernel` while maintaining compatibility with currently functional models, versions, and platforms. MiniMax H3 is a demanding initial workload, not the architectural limit of the solution. Improvements should benefit any consumers satisfying the same execution contracts.
 
-A distribuição em uso foi identificada como uma wheel `0.2.0b3`, Torch 2.13/XPU, alvo BMG, baseada na revisão `1101fd71e10757e90bb6aae0eddbe1aea6317bb3` do LLM Scaler. A árvore upstream de referência declara `0.2.0b4` e apresenta evolução relevante no backend CUTE, na atenção esparsa e nas políticas de GPU. A primeira intervenção deve ser estabelecer um baseline reproduzível entre essas duas revisões, e não alterar o kernel. O `main` é móvel: deve-se registrar e fixar o SHA efetivamente selecionado.
+The distribution currently in use was identified as a `0.2.0b3` wheel, Torch 2.13/XPU, targeting BMG, based on LLM Scaler revision `1101fd71e10757e90bb6aae0eddbe1aea6317bb3`. The reference upstream tree declares `0.2.0b4` and includes significant developments in the CUTE backend, sparse attention, and GPU policies. The first intervention should establish a reproducible baseline across these two revisions rather than modify the kernel. `main` is a moving target: record and pin the SHA actually selected.
 
-O resultado observado de aproximadamente **101,8 s por iteração de denoising em 243 frames** é a motivação para a investigação. Ele não comprova que o Sol-Attn seja o gargalo principal. Atenção densa, preparação e roteamento esparsos, GEMMs quantizados, conversões de layout, alocação, residência, sincronizações e lacunas na fila GPU são candidatos que precisam ser medidos separadamente.
+The observed result of approximately **101.8 s per denoising iteration for 243 frames** motivates the investigation. It does not establish Sol-Attn as the main bottleneck. Dense attention, sparse preparation and routing, quantized GEMMs, layout conversions, allocation, residency, synchronization, and GPU queue gaps are candidates that must be measured separately.
 
-A estratégia técnica é:
+The technical strategy is to:
 
-1. Auditar o fork, o upstream e os testes disponíveis; preservar o ambiente funcional.
-2. Recompilar e validar a revisão b4 no mesmo ambiente, isolando a variável kernel.
-3. Perfilar o workflow real e identificar os operadores, contratos e gargalos predominantes.
-4. Criar uma bancada mínima de replay e comparação A/B, reutilizando a infraestrutura upstream.
-5. Explorar parâmetros de tuning existentes antes de modificar C++/SYCL.
-6. Introduzir variantes internas de kernel somente quando a evidência justificar, preservando as implementações de referência.
-7. Validar o ganho end-to-end, a correção numérica, a estabilidade e a retrocompatibilidade antes de promover qualquer variante.
+1. Audit the fork, upstream, and available tests; preserve the functional environment.
+2. Rebuild and validate revision b4 in the same environment, isolating the kernel variable.
+3. Profile the actual workflow and identify the predominant operators, contracts, and bottlenecks.
+4. Create a minimal replay and A/B comparison workbench, reusing upstream infrastructure.
+5. Explore existing tuning parameters before modifying C++/SYCL.
+6. Introduce internal kernel variants only when supported by evidence, preserving the reference implementations.
+7. Validate end-to-end gains, numerical correctness, stability, and backward compatibility before promoting any variant.
 
-Não há justificativa inicial para criar um executor exclusivo do H3, substituir o Comfy Kitchen, abandonar o PyTorch, reescrever o Sol-Attn integralmente ou migrar a ABI. Essas iniciativas aumentariam a superfície de manutenção sem um benefício ainda demonstrado.
+There is no initial justification for creating an H3-exclusive executor, replacing Comfy Kitchen, abandoning PyTorch, completely rewriting Sol-Attn, or migrating the ABI. These initiatives would increase the maintenance surface without a demonstrated benefit.
 
-## 2. Objetivos, requisitos e limites
+## 2. Objectives, requirements, and limits
 
-### 2.1 Objetivos
+### 2.1 Objectives
 
-- Reduzir o tempo de geração e o custo por iteração, priorizando os componentes com maior impacto real.
-- Reduzir materializações, transferências e alocações desnecessárias quando identificadas.
-- Melhorar a utilização dos XMX/DPAS, a ocupação e a eficiência de memória conforme o perfil de cada operação.
-- Manter os caminhos existentes disponíveis e permitir rollback por configuração ou por artefato.
-- Preservar os contratos numéricos e semânticos dos operadores, inclusive os controles de atenção esparsa.
-- Manter a evolução próxima do upstream, com patches pequenos, testáveis e potencialmente contribuíveis.
-- Construir uma capacidade incremental de comparação de kernels e de detecção de regressões entre futuras versões.
+- Reduce generation time and cost per iteration, prioritizing the components with the greatest actual impact.
+- Reduce unnecessary materializations, transfers, and allocations where identified.
+- Improve XMX/DPAS utilization, occupancy, and memory efficiency according to the profile of each operation.
+- Keep existing paths available and enable rollback through configuration or artifacts.
+- Preserve operators' numerical and semantic contracts, including sparse attention controls.
+- Keep development close to upstream, with small, testable, potentially upstreamable patches.
+- Incrementally build the ability to compare kernels and detect regressions across future releases.
 
-### 2.2 Escopo e critérios de evidência
+### 2.2 Scope and evidence criteria
 
-| Classificação | Significado | Uso na implementação |
+| Classification | Meaning | Use in implementation |
 |---|---|---|
-| Fato arquitetural | Comportamento ou interface identificada na revisão de referência do código/documentação | Confirmar na revisão efetivamente compilada |
-| Relato externo | Medição, falha ou correção observada em outro ambiente | Reproduzir localmente antes de portar correções |
-| Hipótese de desempenho | Explicação plausível ou estimativa analítica | Validar com profiling e experimentos controlados |
-| Decisão arquitetural | Diretriz de implementação e governança | Aplicar respeitando os gates de aceitação |
-| Resultado experimental | Medição reproduzível no ambiente alvo | Usar para promover, rejeitar ou revisar uma mudança |
+| Architectural fact | Behavior or interface identified in the reference code/documentation revision | Confirm in the revision actually compiled |
+| External report | Measurement, failure, or fix observed in another environment | Reproduce locally before porting fixes |
+| Performance hypothesis | Plausible explanation or analytical estimate | Validate through profiling and controlled experiments |
+| Architectural decision | Implementation and governance guideline | Apply subject to acceptance gates |
+| Experimental result | Reproducible measurement in the target environment | Use to promote, reject, or revise a change |
 
-O baseline de 101,8 s/it ainda não possui decomposição de tempo por operador neste plano. Não existe meta percentual de ganho definida a priori. A compatibilidade é um requisito de engenharia verificável para os contratos cobertos pelos testes, não uma garantia absoluta para toda combinação possível de hardware, driver e software.
+The 101.8 s/it baseline does not yet have a per-operator time breakdown in this plan. No percentage improvement target is defined a priori. Compatibility is a verifiable engineering requirement for the contracts covered by tests, not an absolute guarantee for every possible combination of hardware, drivers, and software.
 
-## 3. Arquitetura atual do ecossistema OmniXPU
+## 3. Current OmniXPU ecosystem architecture
 
-### 3.1 Fronteiras de responsabilidade
+### 3.1 Responsibility boundaries
 
 ```mermaid
 flowchart TD
-    UI[ComfyUI upstream: modelos e workflows]
-    AD[ComfyUI-OmniXPU: adaptadores residuais]
-    CK[Comfy Kitchen: schemas, registry e dispatch]
-    CX[comfy-kitchen-xpu: provider XPU]
-    AM[comfy-aimdo-xpu: provider de memória]
-    K[omni_xpu_kernel: wrappers e operadores nativos]
+    UI[Upstream ComfyUI: models and workflows]
+    AD[ComfyUI-OmniXPU: residual adapters]
+    CK[Comfy Kitchen: schemas, registry and dispatch]
+    CX[comfy-kitchen-xpu: XPU provider]
+    AM[comfy-aimdo-xpu: memory provider]
+    K[omni_xpu_kernel: wrappers and native operators]
     N[CUTE / SYCL-TLA / ESIMD / oneDNN]
-    T[PyTorch XPU: tensors, streams e allocator]
+    T[PyTorch XPU: tensors, streams and allocator]
     R[SYCL / Unified Runtime / Level Zero]
-    GPU[Driver e GPU Intel XPU]
+    GPU[Intel XPU driver and GPU]
     UI --> CK --> CX --> K --> N --> R --> GPU
-    T -.->|tensores, stream e allocator| K
+    T -.->|tensors, stream and allocator| K
     T --> R
     UI --> AD
     AD --> CK
@@ -78,195 +78,195 @@ flowchart TD
     AM --> R
 ```
 
-O diagrama representa responsabilidades e dependências lógicas, não uma sequência obrigatória de chamadas. O kernel consome tensores, allocator e stream do PyTorch XPU; os caminhos nativos despacham trabalho sobre o runtime SYCL/UR/Level Zero, sem retornar ao PyTorch como etapa obrigatória de execução. O AIMDO atua em paralelo à execução dos kernels; não é uma etapa computacional de atenção ou GEMM.
+The diagram represents responsibilities and logical dependencies, not a mandatory call sequence. The kernel consumes PyTorch XPU tensors, allocator, and stream; native paths dispatch work through the SYCL/UR/Level Zero runtime without returning to PyTorch as a mandatory execution stage. AIMDO operates alongside kernel execution; it is not an attention or GEMM computation stage.
 
-| Componente | Responsabilidade | Limite da intervenção |
+| Component | Responsibility | Intervention boundary |
 |---|---|---|
-| ComfyUI upstream | Arquitetura dos modelos, workflow, preparação de entradas, política de atenção e integração de memória | Preservar checkout limpo; corrigir aqui apenas problemas pertencentes à aplicação |
-| ComfyUI-OmniXPU | Adaptar pontos residuais não cobertos pelo Kitchen e aplicar compatibilidade opt-in | Evitar duplicar operadores genéricos ou criar patches preventivos |
-| Comfy Kitchen | APIs, schemas, registry, constraints e política de escolha de backend | Preservar o contrato público |
-| `comfy-kitchen-xpu` | Provider que anuncia capacidades realmente disponíveis, valida a companion wheel e encaminha operações ao kernel | Alterar apenas quando a adaptação ou integração exigir |
-| `comfy-aimdo-xpu` | DynamicVRAM, residência, virtualização e interação com o allocator/runtime XPU | Tratar separadamente de otimizações de kernels |
-| `omni_xpu_kernel` | Operadores nativos, especializações de hardware, layouts, dispatch interno e implementações SYCL/C++ | Escopo principal do desenvolvimento |
-| SYCL-TLA / ESIMD / oneDNN | Primitivas matriciais, vetoriais e GEMMs | Reutilizar abstrações e manter revisões pinadas |
-| PyTorch XPU / UR / Level Zero | Tensors, filas, sincronização, alocação e execução no dispositivo | Respeitar ownership, streams, ABI e semântica assíncrona |
+| Upstream ComfyUI | Model architecture, workflow, input preparation, attention policy, and memory integration | Preserve a clean checkout; fix only application-level issues here |
+| ComfyUI-OmniXPU | Adapt remaining integration points not covered by Kitchen and apply opt-in compatibility measures | Avoid duplicating generic operators or creating preventive patches |
+| Comfy Kitchen | APIs, schemas, registry, constraints, and backend selection policy | Preserve the public contract |
+| `comfy-kitchen-xpu` | Provider that advertises actually available capabilities, validates the companion wheel, and forwards operations to the kernel | Change only when adaptation or integration requires it |
+| `comfy-aimdo-xpu` | DynamicVRAM, residency, virtualization, and interaction with the XPU allocator/runtime | Handle separately from kernel optimizations |
+| `omni_xpu_kernel` | Native operators, hardware specializations, layouts, internal dispatch, and SYCL/C++ implementations | Primary development scope |
+| SYCL-TLA / ESIMD / oneDNN | Matrix and vector primitives, and GEMMs | Reuse abstractions and keep revisions pinned |
+| PyTorch XPU / UR / Level Zero | Tensors, queues, synchronization, allocation, and device execution | Respect ownership, streams, ABI, and asynchronous semantics |
 
-Os kernels nativos permanecem no [`intel/llm-scaler`](https://github.com/intel/llm-scaler), enquanto o [`xiangyuT/comfy-kitchen-xpu`](https://github.com/xiangyuT/comfy-kitchen-xpu) constitui o provider consumidor. Sua documentação de [companion wheels](https://github.com/xiangyuT/comfy-kitchen-xpu/blob/main/packaging/omni_xpu_kernel/README.md) estabelece revisão do kernel, revisão do SYCL-TLA, target AOT, requisitos de runtime e validação do artefato. O fork de desenvolvimento deve preservar esse modelo de distribuição.
+Native kernels remain in [`intel/llm-scaler`](https://github.com/intel/llm-scaler), while [`xiangyuT/comfy-kitchen-xpu`](https://github.com/xiangyuT/comfy-kitchen-xpu) is the consuming provider. Its [companion wheels](https://github.com/xiangyuT/comfy-kitchen-xpu/blob/main/packaging/omni_xpu_kernel/README.md) documentation establishes the kernel revision, SYCL-TLA revision, AOT target, runtime requirements, and artifact validation. The development fork should preserve this distribution model.
 
-### 3.2 Integração e observabilidade
+### 3.2 Integration and observability
 
-A extensão ComfyUI-OmniXPU organiza adaptadores e patches em um registro de componentes (`COMPONENTS`), com flags individuais, classificação e estado de aplicação. O mecanismo de bootstrap dos providers, incluindo `OMNIXPU_PROVIDER_BOOTSTRAP`, possibilita verificar compatibilidade antes da ativação. O nó OmniXPU Status e os diagnósticos de despacho do Kitchen são superfícies existentes de observabilidade que devem ser auditadas antes de criar instrumentação adicional.
+The ComfyUI-OmniXPU extension organizes adapters and patches in a component registry (`COMPONENTS`), with individual flags, classification, and application status. The provider bootstrap mechanism, including `OMNIXPU_PROVIDER_BOOTSTRAP`, enables compatibility checks before activation. The OmniXPU Status node and Kitchen dispatch diagnostics are existing observability surfaces that should be audited before introducing additional instrumentation.
 
-Atenção esparsa deve seguir o caminho nativo do `BlockSparseAttention` quando disponível. O adaptador estende elegibilidade e compatibilidade, enquanto controles dependentes de modelo, seleção de blocos, preparação de QKV e chunking do produtor pertencem às camadas que possuem o contexto do modelo. Não introduzir ramificações como `if model == MiniMaxH3` dentro de um operador genérico.
+Sparse attention should follow the native `BlockSparseAttention` path when available. The adapter extends eligibility and compatibility, while model-dependent controls, block selection, QKV preparation, and producer chunking belong to layers with model context. Do not introduce branches such as `if model == MiniMaxH3` inside a generic operator.
 
-O AIMDO pode utilizar mecanismos de reserva de endereços virtuais Level Zero e integração com o allocator XPU. A forma efetiva de residência e streaming varia por sistema operacional e versão. Alterações de alocação no kernel devem respeitar a política já instalada, evitando duplicar um mecanismo de gerenciamento de VRAM.
+AIMDO may use Level Zero virtual address reservation mechanisms and integration with the XPU allocator. Actual residency and streaming behavior varies by operating system and version. Kernel allocation changes must respect the existing policy, avoiding duplication of a VRAM management mechanism.
 
-### 3.3 Superfície de operadores
+### 3.3 Operator surface
 
-O pacote reúne operadores de atenção, quantização, álgebra linear, normalização e transformação de layouts. O catálogo abaixo descreve as famílias documentadas e os contratos de interesse; não é uma lista de símbolos garantidos em todas as wheels. A referência é o [README do kernel](https://github.com/intel/llm-scaler/blob/main/omni/omni_xpu_kernel/README.md), complementado pela [integração OmniXPU](https://github.com/intel/llm-scaler/blob/main/omni/ComfyUI-OmniXPU/README.md).
+The package provides attention, quantization, linear algebra, normalization, and layout transformation operators. The catalog below describes documented families and contracts of interest; it is not a list of symbols guaranteed to be present in every wheel. The reference is the [kernel README](https://github.com/intel/llm-scaler/blob/main/omni/omni_xpu_kernel/README.md), supplemented by the [OmniXPU integration](https://github.com/intel/llm-scaler/blob/main/omni/ComfyUI-OmniXPU/README.md).
 
-| Família | Motor predominante | Operadores e contratos relevantes | Pontos de investigação |
+| Family | Predominant engine | Relevant operators and contracts | Investigation points |
 |---|---|---|---|
-| `sdp` | ESIMD/SYCL | `sdp.sdp`, caminho `lgrf_sdp` | Precisão de acumuladores, elegibilidade e overflow em ativações de grande magnitude; não ampliar despacho automático sem teste |
-| `cute` | CUTLASS-SYCL / SYCL-TLA | `cute.sdp`, `sdp_bhld_d128`, `sdp_bhld_d120`, `sdp_bhld_fp32_d72` | D128 FP16/BF16, layouts BHLD packed, BLHD-backed e H3 QKV-backed; D72 usa produtos TF32 high/low para entrada FP32, não é redução FP32 bit a bit |
-| `cute` — especializações | CUTE | `sdp_minimax_h3_vae_d64`, `sdp_wan22_cross` | VideoVAE H3 FP16 `[1,32,S,64]` com strides próprios; Wan 2.2 14B Turbo tem contrato exato FP16 BMG Q `[1,75600,40,128]`, K/V `[1,512,40,128]`; outros casos permanecem nos caminhos elegíveis |
-| `cute.sol_attn` / `sol_attn_v2` | CUTE + SYCL | `prepare_with_controls`, `forward_cute_with_controls`, `prepare_carriers`, `centroid_scores`, `pooled_routes` e caminho `token_aug` | Contrato público BMG BF16 BTHD D128, dimensão final contígua, self-attention sem máscara, causal, GQA ou cross-attention; manter política e controles |
-| `int8` | ESIMD + oneDNN | `quantize_int8_tensorwise`, `quantize_int8_rowwise`, `int8_linear`, `int8_linear_prequantized`, `w4a8_linear_prequantized`, ConvRot, GELU/SwiGLU | Quantização, reescalonamento, bias, formato de peso, custo de reorder; W4A8 documentado para decode de 1–8 linhas, com reconstrução dos pesos no dot product e sem matriz INT8 completa |
-| `linear` / `fp8` | oneDNN + ESIMD | `onednn_w8a16_fp8`, `quantize_per_tensor`, `dequantize_per_tensor`, `stochastic_rounding` | FP8 weight-only não implica computação FP8 em todos os caminhos; preservar política de arredondamento e ABI oneDNN |
-| `norm` / layout | ESIMD/SYCL | RMSNorm, LayerNorm, GroupNorm, modulação segmentada e AdaLN | Auditar símbolos como `rms_norm_segmented_modulation`, `group_norm_bmg`, `group_norm_seedvr_bmg` e fusões quando disponíveis; preservar dtype, strides e tolerâncias |
-| `rotary` | SYCL/ESIMD | RoPE, RMS-RoPE, `apply_kitchen_rope` e especializações D128 | Verificar variantes de RoPE, dimensões parciais e layouts; não confundir convenções NeoX e interleaved |
-| `gguf` / `svdq` | ESIMD + oneDNN | GGUF Q4_0/Q4_1/Q8_0/Q4_K/Q6_K, `dequantize_batch`, SVDQuant W4A4 e pós-processamento | Validar formatos packed, scales, alinhamento e materialização; cobertura de W4A8 deve ser verificada separadamente |
-| `kitchen` | SYCL + oneDNN | `gemv_awq_w4a16`, `group_norm_silu_pad3d`, `group_norm_silu_pad3d_out`, `fp16_conv3d`, `fp16_conv3d_out` | AWQ W4A16 documentado: GEMV até 8 linhas, desquantização + oneDNN GEMM acima; variantes `_out` permitem escrita em views compatíveis. Inventariar outras rotas de decode/DeltaNet antes de declará-las suportadas |
+| `sdp` | ESIMD/SYCL | `sdp.sdp`, `lgrf_sdp` path | Accumulator precision, eligibility, and overflow in large-magnitude activations; do not broaden automatic dispatch without testing |
+| `cute` | CUTLASS-SYCL / SYCL-TLA | `cute.sdp`, `sdp_bhld_d128`, `sdp_bhld_d120`, `sdp_bhld_fp32_d72` | D128 FP16/BF16, BHLD-packed, BLHD-backed, and H3 QKV-backed layouts; D72 uses TF32 high/low products for FP32 inputs, not bitwise-identical FP32 reduction |
+| `cute` — specializations | CUTE | `sdp_minimax_h3_vae_d64`, `sdp_wan22_cross` | H3 FP16 VideoVAE `[1,32,S,64]` with specific strides; Wan 2.2 14B Turbo has an exact FP16 BMG contract with Q `[1,75600,40,128]`, K/V `[1,512,40,128]`; other cases remain on eligible paths |
+| `cute.sol_attn` / `sol_attn_v2` | CUTE + SYCL | `prepare_with_controls`, `forward_cute_with_controls`, `prepare_carriers`, `centroid_scores`, `pooled_routes`, and the `token_aug` path | Public BMG BF16 BTHD D128 contract, contiguous last dimension, self-attention without masking, causality, GQA, or cross-attention; preserve policy and controls |
+| `int8` | ESIMD + oneDNN | `quantize_int8_tensorwise`, `quantize_int8_rowwise`, `int8_linear`, `int8_linear_prequantized`, `w4a8_linear_prequantized`, ConvRot, GELU/SwiGLU | Quantization, rescaling, bias, weight format, reorder cost; W4A8 documented for 1–8-row decoding, reconstructing weights within the dot product without a full INT8 matrix |
+| `linear` / `fp8` | oneDNN + ESIMD | `onednn_w8a16_fp8`, `quantize_per_tensor`, `dequantize_per_tensor`, `stochastic_rounding` | Weight-only FP8 does not imply FP8 computation on all paths; preserve rounding policy and oneDNN ABI |
+| `norm` / layout | ESIMD/SYCL | RMSNorm, LayerNorm, GroupNorm, segmented modulation, and AdaLN | Audit symbols such as `rms_norm_segmented_modulation`, `group_norm_bmg`, `group_norm_seedvr_bmg`, and fusions when available; preserve dtype, strides, and tolerances |
+| `rotary` | SYCL/ESIMD | RoPE, RMS-RoPE, `apply_kitchen_rope`, and D128 specializations | Verify RoPE variants, partial dimensions, and layouts; do not confuse NeoX and interleaved conventions |
+| `gguf` / `svdq` | ESIMD + oneDNN | GGUF Q4_0/Q4_1/Q8_0/Q4_K/Q6_K, `dequantize_batch`, SVDQuant W4A4, and postprocessing | Validate packed formats, scales, alignment, and materialization; verify W4A8 coverage separately |
+| `kitchen` | SYCL + oneDNN | `gemv_awq_w4a16`, `group_norm_silu_pad3d`, `group_norm_silu_pad3d_out`, `fp16_conv3d`, `fp16_conv3d_out` | Documented AWQ W4A16: GEMV up to 8 rows, dequantization + oneDNN GEMM above that; `_out` variants enable writes to compatible views. Inventory other decode/DeltaNet paths before declaring them supported |
 
-**Inventário operacional:** consultar `native_capabilities()`, as funções `supports_*`, `device.info(index)` e metadata da wheel; em Linux, verificar `core_aot_target() == __xpu_target__`. O manifesto de build e a lista de símbolos devem ser registrados juntos. Capacidade anunciada não equivale a elegibilidade de qualquer shape nem a superioridade de desempenho. Identificar os operadores efetivamente chamados pelo provider e seus fallbacks, não apenas os que existem no código.
+**Operational inventory:** inspect `native_capabilities()`, the `supports_*` functions, `device.info(index)`, and wheel metadata; on Linux, verify `core_aot_target() == __xpu_target__`. Record the build manifest and symbol list together. Advertised capability does not imply eligibility for every shape or superior performance. Identify the operators actually invoked by the provider and their fallbacks, not merely those present in the code.
 
-Em particular, medir separadamente a quantização, ConvRot e as projeções. O adaptador upstream documenta uma rota opt-in para compartilhar ConvRot e quantização rowwise INT8 entre Q/K/V do Qwen-Image 2.1 (`OMNIXPU_QWEN_IMAGE21_QKV`), dependente de BF16 contíguo e projeções compatíveis. É um exemplo de otimização produtor-consumidor já existente a ser inventariada, não uma regra geral para outros modelos.
+In particular, measure quantization, ConvRot, and projections separately. The upstream adapter documents an opt-in path for sharing ConvRot and rowwise INT8 quantization across Q/K/V in Qwen-Image 2.1 (`OMNIXPU_QWEN_IMAGE21_QKV`), requiring contiguous BF16 and compatible projections. This is an existing producer-consumer optimization to inventory, not a general rule for other models.
 
-### 3.4 Empacotamento, ABI e versões
+### 3.4 Packaging, ABI, and versions
 
-Na revisão de referência `0.2.0b4`, o kernel reconhece Torch XPU 2.10–2.14, sendo o Torch 2.13 a referência de build completo documentado. Reconhecimento de uma versão não equivale a validação funcional em todas as combinações. A distribuição deve manter artefatos específicos por versão compatível do Torch e target AOT, incluindo requisitos de Python, compilador e runtime nativo.
+In reference revision `0.2.0b4`, the kernel recognizes Torch XPU 2.10–2.14, with Torch 2.13 serving as the documented full-build reference. Recognition of a version does not imply functional validation across all combinations. Distribution must maintain artifacts specific to each compatible Torch version and AOT target, including Python, compiler, and native runtime requirements.
 
-O build CUTE no Windows possui caráter experimental e requer validação própria. Não presumir que uma wheel Linux BMG seja equivalente a uma wheel Windows BMG, nem que targets BMG, DG2 e PTL-H sejam intercambiáveis. Cobertura oficial e cobertura de forks comunitários devem ser distinguidas.
+The Windows CUTE build is experimental and requires separate validation. Do not assume that a Linux BMG wheel is equivalent to a Windows BMG wheel, or that BMG, DG2, and PTL-H targets are interchangeable. Distinguish official coverage from community fork coverage.
 
-O pacote contém uma integração híbrida: bindings legados baseados em `pybind11` e operadores modernos registrados via `TORCH_LIBRARY`/`torch.ops`. A existência de uma interface legada não exige substituir toda a camada de bindings. A migração de um operador para o dispatcher deve ser orientada por problemas reproduzidos de integração, graph breaks ou necessidade de `torch.compile`.
+The package contains hybrid integration: legacy `pybind11` bindings and modern operators registered through `TORCH_LIBRARY`/`torch.ops`. The existence of a legacy interface does not require replacing the entire binding layer. Operator migration to the dispatcher should be driven by reproduced integration issues, graph breaks, or the need for `torch.compile`.
 
-Para Torch 2.13, o README do kernel documenta oneDNN 3.11.2 (pacotes Linux 2026.0.0 e instalação oneAPI 2026.0 correspondente no Windows), incluindo empacotamento da `dnnl.dll` no Windows. A identidade de wheel segue o padrão PEP 440 `<versão>+torch<minor>.<target>`; registrar também SO, Python, hash, revisão do compilador e dependências. A nomenclatura de target deve vir do build, não ser inferida da grafia do SKU.
+For Torch 2.13, the kernel README documents oneDNN 3.11.2 (Linux 2026.0.0 packages and the corresponding oneAPI 2026.0 installation on Windows), including packaging `dnnl.dll` on Windows. Wheel identity follows the PEP 440 pattern `<version>+torch<minor>.<target>`; also record OS, Python, hash, compiler revision, and dependencies. Target nomenclature must come from the build, not be inferred from the SKU name.
 
-Construir com os headers do ambiente alvo (`--no-build-isolation --no-deps` conforme documentação) e instalar a wheel experimental em ambiente separado. `--force-reinstall --no-deps` pode ser utilizado somente após verificar que todas as dependências já são compatíveis; não usar para mascarar incompatibilidade. Validar importação fora da árvore de fontes, evitando que o checkout esconda o pacote instalado. Em Windows, o README distingue o build experimental do sidecar CUTE (headers SYCL-TLA e `OMNI_XPU_REQUIRE_CUTE=1`) da seleção de runtime (`OMNI_ATTN_BACKEND=cute`); conferir os dois, de acordo com a revisão e o provider efetivo.
+Build against the target environment's headers (`--no-build-isolation --no-deps` as documented) and install the experimental wheel in a separate environment. `--force-reinstall --no-deps` may be used only after verifying that all dependencies are already compatible; do not use it to conceal incompatibility. Validate imports outside the source tree to prevent the checkout from shadowing the installed package. On Windows, the README distinguishes the experimental CUTE sidecar build (SYCL-TLA headers and `OMNI_XPU_REQUIRE_CUTE=1`) from runtime selection (`OMNI_ATTN_BACKEND=cute`); verify both according to the actual revision and provider.
 
-A matriz inicial deve manter Torch 2.13 e o ambiente atualmente funcional. APIs de Torch 2.15, como opções adicionais de `MemPool` e recursos de profiling/captura XPU, são melhorias futuras condicionadas à disponibilidade e validação da ABI; não são premissas da arquitetura.
+The initial matrix should retain Torch 2.13 and the currently functional environment. Torch 2.15 APIs, such as additional `MemPool` options and XPU profiling/capture features, are future improvements contingent on availability and ABI validation; they are not architectural assumptions.
 
-## 4. Microarquitetura Intel XPU e restrições de execução
+## 4. Intel XPU microarchitecture and execution constraints
 
-### 4.1 BMG-G31, BMG-G21, DG2 e PTL-H
+### 4.1 BMG-G31, BMG-G21, DG2, and PTL-H
 
-A Arc Pro B70 é o alvo inicial de experimentação. A ficha técnica Intel informa 32 Xe2 cores, 256 XMX, 32 GB GDDR6, interface de 256 bits, largura de banda nominal de 608 GB/s e 367 TOPS INT8 de pico. O desempenho efetivo depende de frequência, configuração de ECC, residência, utilização de motores matriciais, padrões de acesso à memória e runtime. A quantidade de VRAM utilizável deve ser coletada no ambiente, não inferida apenas da capacidade nominal.
+The Arc Pro B70 is the initial experimental target. Intel's specifications list 32 Xe2 cores, 256 XMX engines, 32 GB GDDR6, a 256-bit interface, nominal bandwidth of 608 GB/s, and peak INT8 performance of 367 TOPS. Actual performance depends on frequency, ECC configuration, residency, matrix engine utilization, memory access patterns, and runtime. Usable VRAM must be measured in the environment, not inferred solely from nominal capacity.
 
-| Família | Aspectos relevantes para o tuning |
+| Family | Relevant tuning considerations |
 |---|---|
-| BMG-G31 (B70) | Maior capacidade e paralelismo; tiles e políticas podem diferir de G21 |
-| BMG-G21 (B580/B60) | 20 Xe2 cores e 160 XMX; B580 com 12 GB e B60 com 24 GB, ambas com 456 GB/s nominais; validar políticas de ocupação e pressão de VRAM |
-| DG2 (A770 e afins) | Arquitetura e subgrupos diferentes; cobertura de operações a confirmar na árvore oficial e nos artefatos |
-| PTL-H (Xe3) | Outro target AOT; especializações e contratos próprios; não reutilizar binário BMG como se fosse compatível |
+| BMG-G31 (B70) | Greater capacity and parallelism; tiles and policies may differ from G21 |
+| BMG-G21 (B580/B60) | 20 Xe2 cores and 160 XMX engines; B580 with 12 GB and B60 with 24 GB, both with nominal 456 GB/s; validate occupancy policies and VRAM pressure |
+| DG2 (A770 and related GPUs) | Different architecture and subgroups; confirm operation coverage in the official tree and artifacts |
+| PTL-H (Xe3) | Another AOT target; distinct specializations and contracts; do not reuse BMG binaries as if compatible |
 
-Para subgrupos SYCL convencionais, os alvos Xe2 (BMG) e Xe3 (PTL-H) utilizam tamanhos 16/32; DG2 também admite 8. Não portar anotações `reqd_sub_group_size(8)` para BMG/PTL-H. Distinguir tamanho de subgrupo SYCL de largura de instrução ESIMD/ISA, que segue regras próprias. Confirmar os recursos da toolchain e do alvo efetivo.
+For conventional SYCL subgroups, Xe2 (BMG) and Xe3 (PTL-H) targets use sizes 16/32; DG2 also supports 8. Do not port `reqd_sub_group_size(8)` annotations to BMG/PTL-H. Distinguish SYCL subgroup size from ESIMD/ISA instruction width, which follows its own rules. Confirm the toolchain and actual target capabilities.
 
-Referências: [Intel Arc Pro B70 — especificações](https://www.intel.com/content/www/us/en/products/sku/245797/intel-arc-pro-b70-graphics/specifications.html), [arquitetura Arc Pro B-Series](https://dgpu-docs.intel.com/overview/architecture/gpu-architecture.html) e [guia oneAPI de arquitetura Xe](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/intel-xe-gpu-architecture.html). A configuração ECC, o PCI ID e a memória disponível devem ser coletados do dispositivo real. Não recomendar desativar ECC como requisito de desempenho: trata-se de uma política de integridade e capacidade a avaliar separadamente.
+References: [Intel Arc Pro B70 — specifications](https://www.intel.com/content/www/us/en/products/sku/245797/intel-arc-pro-b70-graphics/specifications.html), [Arc Pro B-Series architecture](https://dgpu-docs.intel.com/overview/architecture/gpu-architecture.html), and [oneAPI Xe architecture guide](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/intel-xe-gpu-architecture.html). Collect ECC configuration, PCI ID, and available memory from the actual device. Do not recommend disabling ECC as a performance requirement: it is an integrity and capacity policy to evaluate separately.
 
-### 4.2 DPAS, XMX, GRF e SLM
+### 4.2 DPAS, XMX, GRF, and SLM
 
-Os caminhos CUTE/SYCL-TLA e ESIMD já utilizam a infraestrutura matricial Xe. Não se trata de adicionar DPAS a uma atenção que não o utiliza, mas de investigar o quanto os motores matriciais são alimentados adequadamente.
+The CUTE/SYCL-TLA and ESIMD paths already use Xe matrix infrastructure. The question is not how to add DPAS to attention that does not use it, but how effectively the matrix engines are fed.
 
-Para Xe2-HPG, o guia oneAPI usa a B580 como referência: oito motores vetoriais por Xe-core, oito contextos de hardware por motor, registradores de 512 bits, L1 de 256 KB e SLM de 128 KB por core. O modo de 128 registradores corresponde a 8 KiB por thread; 256 registradores correspondem a 16 KiB. Em um modelo de orçamento de 64 KiB de registradores por motor, esses modos permitem respectivamente até oito e quatro threads residentes. Esses são limites de recursos, não valores medidos de ocupação da B70. A ocupação real também depende de SLM, workgroup, subgroup, compilador e alocação efetiva.
+For Xe2-HPG, the oneAPI guide uses the B580 as a reference: eight vector engines per Xe-core, eight hardware contexts per engine, 512-bit registers, 256 KB L1, and 128 KB SLM per core. The 128-register mode corresponds to 8 KiB per thread; 256 registers correspond to 16 KiB. Under a model with a 64 KiB register budget per engine, these modes permit up to eight and four resident threads, respectively. These are resource limits, not measured B70 occupancy figures. Actual occupancy also depends on SLM, workgroup, subgroup, compiler, and effective allocation.
 
-Um workgroup que consome toda a SLM de 128 KB impede a coexistência de outro workgroup que necessite dessa memória no mesmo core. Não se deduz daí que a ocupação máxima seja sempre o melhor desempenho: reutilização de dados e redução de spill podem compensar menor residência. Consultar [Thread Mapping and GPU Occupancy](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/thread-mapping-and-gpu-occupancy.html).
+A workgroup that consumes the entire 128 KB SLM prevents another workgroup requiring that memory from coexisting on the same core. This does not imply that maximum occupancy always provides the best performance: data reuse and reduced spilling can compensate for lower residency. See [Thread Mapping and GPU Occupancy](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/thread-mapping-and-gpu-occupancy.html).
 
-O trade-off entre 128 e 256 GRF por thread é importante:
+The trade-off between 128 and 256 GRF per thread is important:
 
-| Configuração | Benefício potencial | Risco |
+| Configuration | Potential benefit | Risk |
 |---|---|---|
-| 128 GRF | Maior número de threads residentes e ocultação de latência | Register spilling em kernels com muitos acumuladores e temporários |
-| 256 GRF | Maior orçamento de registradores para tiles matriciais e estados de softmax | Redução de ocupação e paralelismo |
-| SLM maior | Reutilização de dados e redução de acessos externos | Menor número de workgroups residentes |
-| Tiles maiores | Melhor reaproveitamento e intensidade aritmética | Pressão de registradores, SLM e cauda de execução |
-| Prefetch e double buffering | Sobreposição de acesso e computação | Mais temporários, dependências e pressão de recursos |
+| 128 GRF | More resident threads and latency hiding | Register spilling in kernels with many accumulators and temporaries |
+| 256 GRF | Greater register budget for matrix tiles and softmax states | Reduced occupancy and parallelism |
+| Larger SLM | Data reuse and fewer external accesses | Fewer resident workgroups |
+| Larger tiles | Better reuse and arithmetic intensity | Register pressure, SLM pressure, and execution tail |
+| Prefetch and double buffering | Overlapping memory access and computation | More temporaries, dependencies, and resource pressure |
 
-Uma preparação predominantemente limitada por memória pode se beneficiar de 128 GRF e um mainloop DPAS pode se beneficiar de 256 GRF, mas isso deve ser tratado como hipótese de tuning. O perfil ótimo pode variar por shape, SKU, versão do IGC e configuração de tiles. Não fixar esses valores em toda a biblioteca sem medir.
+A predominantly memory-bound preparation stage may benefit from 128 GRF, and a DPAS mainloop may benefit from 256 GRF, but this must be treated as a tuning hypothesis. The optimal profile may vary by shape, SKU, IGC version, and tile configuration. Do not hard-code these values across the entire library without measurement.
 
-Reutilizar as abstrações do [`intel/sycl-tla`](https://github.com/intel/sycl-tla), incluindo seus átomos Xe e políticas cooperativas, antes de criar uma implementação ESIMD independente. A extensão experimental [`sycl_ext_intel_grf_size`](https://github.com/intel/llvm/blob/sycl/sycl/doc/extensions/experimental/sycl_ext_intel_grf_size.asciidoc) deve ser utilizada somente com toolchain pinada e validação correspondente.
+Reuse the abstractions in [`intel/sycl-tla`](https://github.com/intel/sycl-tla), including its Xe atoms and cooperative policies, before creating an independent ESIMD implementation. The experimental [`sycl_ext_intel_grf_size`](https://github.com/intel/llvm/blob/sycl/sycl/doc/extensions/experimental/sycl_ext_intel_grf_size.asciidoc) extension should be used only with a pinned toolchain and corresponding validation.
 
-### 4.3 Roofline como ferramenta de diagnóstico
+### 4.3 Roofline as a diagnostic tool
 
-O modelo Roofline é útil para orientar a investigação: o desempenho de uma operação pode ser limitado pela capacidade computacional ou pela largura de banda, dependendo da intensidade aritmética e dos custos de acesso à memória. Transposições, cópias e normalizações isoladas tendem a apresentar baixa intensidade aritmética, enquanto GEMMs e atenção apresentam maior potencial de uso dos motores matriciais.
+The Roofline model is useful for guiding the investigation: an operation's performance may be limited by compute capacity or bandwidth, depending on arithmetic intensity and memory access costs. Isolated transposes, copies, and normalizations tend to exhibit low arithmetic intensity, whereas GEMMs and attention have greater potential to exploit matrix engines.
 
-A análise deve utilizar throughput e largura de banda efetivamente medidos no ambiente, incluindo tráfego observado. Picos teóricos da B70 e estimativas derivadas de TOPS INT8 não são benchmarks de CUTE FMHA ou Sol-Attn. Não extrapolar densidade de roteamento de outras GPUs ou sequências menores como se fosse constante.
+The analysis should use throughput and bandwidth actually measured in the environment, including observed traffic. Theoretical B70 peaks and estimates derived from INT8 TOPS are not CUTE FMHA or Sol-Attn benchmarks. Do not extrapolate routing density from other GPUs or shorter sequences as if it were constant.
 
-#### Referência quantitativa da B70
+#### Quantitative B70 reference
 
-O limite teórico de Roofline é `min(P_pico, BW × I)`, sendo `I` a intensidade aritmética medida em operações por byte transferido à memória global. O ponto de transição `I* = P_pico / BW` permite orientar experimentos. Para a B70, usando 608 GB/s nominais e unidades decimais:
+The theoretical Roofline limit is `min(P_peak, BW × I)`, where `I` is arithmetic intensity measured in operations per byte transferred to global memory. The crossover point `I* = P_peak / BW` helps guide experiments. For the B70, using nominal 608 GB/s and decimal units:
 
-| Caminho | Pico utilizado | Intensidade de transição aproximada | Natureza do valor |
+| Path | Peak used | Approximate crossover intensity | Nature of value |
 |---|---:|---:|---|
-| FP32 vetorial | 22,94 TFLOP/s | 37,7 FLOP/B | Estimativa nominal: 256 motores × 16 lanes × 2 operações/FMA × 2,8 GHz |
-| BF16/FP16 XMX | 183,5 TFLOP/s | 301,8 FLOP/B | Estimativa condicional a uma relação de throughput de 1:2 frente a INT8; não é especificação oficial BF16 |
-| INT8 XMX | 367 TOPS | 603,6 OP/B | Pico nominal publicado pela Intel |
+| Vector FP32 | 22.94 TFLOP/s | 37.7 FLOP/B | Nominal estimate: 256 engines × 16 lanes × 2 operations/FMA × 2.8 GHz |
+| BF16/FP16 XMX | 183.5 TFLOP/s | 301.8 FLOP/B | Estimate conditional on a 1:2 throughput ratio relative to INT8; not an official BF16 specification |
+| INT8 XMX | 367 TOPS | 603.6 OP/B | Nominal peak published by Intel |
 
-A fórmula FP32 é um modelo de capacidade, não uma medição. A relação INT8/BF16 deve ser confirmada para instrução, precisão e convenção de contagem de operações utilizadas. O Roofline prático deve substituir os picos pelos tetos sustentados medidos, separando banda GDDR6, cache, SLM e transferências PCIe. Usar volume de dados efetivamente movimentado; uma view sem cópia não equivale a tráfego zero durante o processamento. A métrica INT8 OP/B não pode ser comparada diretamente a FLOP/B como se a precisão fosse idêntica.
+The FP32 formula is a capacity model, not a measurement. The INT8/BF16 ratio must be confirmed for the instruction, precision, and operation-counting convention used. The practical Roofline should replace peak values with measured sustained ceilings, distinguishing GDDR6 bandwidth, cache, SLM, and PCIe transfers. Use the amount of data actually moved; a zero-copy view does not imply zero traffic during processing. The INT8 OP/B metric cannot be compared directly with FLOP/B as if precision were identical.
 
-Um projeto independente, [`horvay/b70-minimax-h3`](https://github.com/horvay/b70-minimax-h3), reportou aproximadamente 95 TFLOP/s em um caso de SDPA BF16 de 16k tokens em Linux e cerca de 18 TFLOP/s em shaders Vulkan próprios. Trata-se de referência externa de um caso específico, não de evidência de desempenho sustentado em Windows, CUTE ou Sol-Attn a 64k tokens.
+An independent project, [`horvay/b70-minimax-h3`](https://github.com/horvay/b70-minimax-h3), reported approximately 95 TFLOP/s in a 16k-token BF16 SDPA case on Linux and around 18 TFLOP/s in its own Vulkan shaders. This is an external reference for a specific case, not evidence of sustained performance on Windows, CUTE, or Sol-Attn at 64k tokens.
 
-### 4.4 Compilador como fonte independente de regressão
+### 4.4 The compiler as an independent source of regressions
 
-Há registro de regressão no compilador IGC para um kernel ESIMD/DPAS de atenção em Xe2. No caso descrito em [`intel/llvm#22240`](https://github.com/intel/llvm/issues/22240), uma mudança de IGC 2.28.4 para 2.34.4 alterou a estratégia de alocação de registradores e produziu:
+An IGC compiler regression has been reported for an ESIMD/DPAS attention kernel on Xe2. In the case described in [`intel/llvm#22240`](https://github.com/intel/llvm/issues/22240), a change from IGC 2.28.4 to 2.34.4 altered the register allocation strategy and produced:
 
-| Métrica reportada | Antes | Depois |
+| Reported metric | Before | After |
 |---|---:|---:|
-| Spill | 0 bytes | 4.096 bytes |
-| Latência | 13,266 ms | 17,620 ms |
-| Variação de latência | — | +32,8% |
+| Spill | 0 bytes | 4,096 bytes |
+| Latency | 13.266 ms | 17.620 ms |
+| Latency change | — | +32.8% |
 
-Também há relatos de saídas incorretas em cargas Triton FP8 fused-MoE com revisões IGC 2.41.5/2.42.14 ([vLLM #61300](https://github.com/vllm-project/vllm/issues/61300)). Esses relatos não comprovam que os kernels OmniXPU tenham o mesmo defeito, mas justificam registrar compilador e testar tanto correção quanto desempenho em upgrades.
+Incorrect outputs have also been reported in Triton FP8 fused-MoE workloads with IGC revisions 2.41.5/2.42.14 ([vLLM #61300](https://github.com/vllm-project/vllm/issues/61300)). These reports do not establish that OmniXPU kernels have the same defect, but justify recording the compiler version and testing both correctness and performance during upgrades.
 
-O CI deverá comparar, quando a toolchain expuser tais métricas, spill, instruções, ocupação e latência contra o baseline. **Spill zero não é requisito universal:** uma pequena quantidade de spill pode coexistir com maior throughput. Bloquear regressões materiais inexplicadas e falhas de correção, não qualquer alteração isolada da métrica.
+CI should compare spill, instructions, occupancy, and latency against the baseline whenever the toolchain exposes these metrics. **Zero spill is not a universal requirement:** a small amount of spilling may coexist with higher throughput. Block unexplained material regressions and correctness failures, not every isolated change in the metric.
 
-### 4.5 Windows WDDM e Linux xe
+### 4.5 Windows WDDM and Linux xe
 
-As diferenças de gerenciamento de memória, preempção, watchdog, driver e residência exigem validação independente por sistema operacional. Um kernel aceito em Linux não deve ser promovido automaticamente em Windows.
+Differences in memory management, preemption, watchdog behavior, drivers, and residency require independent validation for each operating system. A kernel accepted on Linux must not be automatically promoted on Windows.
 
-O TDR do Windows não é um limite rígido universal de duração de uma função SYCL: depende da conclusão ou preempção de trabalho no dispositivo. Despachos longos aumentam a necessidade de investigação, mas também existem hangs e erros de driver sem relação direta com a duração. Um relato de `DEVICE_LOST` no [IGCIT #1487](https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1487) refere-se especificamente a cooperative matrix via Vulkan; não constitui prova de defeito no SYCL/Level Zero.
+Windows TDR is not a universal hard limit on the duration of a SYCL function: it depends on the completion or preemption of device work. Long dispatches warrant investigation, but hangs and driver errors unrelated to duration also occur. A report of `DEVICE_LOST` in [IGCIT #1487](https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1487) specifically concerns cooperative matrices through Vulkan; it does not establish a SYCL/Level Zero defect.
 
-A [documentação WDDM de TDR](https://learn.microsoft.com/windows-hardware/drivers/display/timeout-detection-and-recovery) registra timeout padrão de dois segundos para conclusão/preempção de trabalho; `0x141` e `0x116` são classes de eventos a registrar, não indicadores exclusivos de um único kernel. No Linux, o [`xe`](https://docs.kernel.org/gpu/xe/xe_exec_queue.html) tem parâmetros de fila como `job_timeout_ms`; coletar o valor efetivo, modo de execução e versão do driver. Não impor um valor presumido como limite universal de despacho. Registrar também ReBAR, política de energia, ECC, flags UR/Level Zero e encerramento normal de processos para reproduzir incidentes de runtime.
+The [WDDM TDR documentation](https://learn.microsoft.com/windows-hardware/drivers/display/timeout-detection-and-recovery) specifies a default two-second timeout for work completion/preemption; `0x141` and `0x116` are event classes to record, not indicators exclusive to a single kernel. On Linux, [`xe`](https://docs.kernel.org/gpu/xe/xe_exec_queue.html) has queue parameters such as `job_timeout_ms`; collect the actual value, execution mode, and driver version. Do not impose an assumed value as a universal dispatch limit. Also record ReBAR, power policy, ECC, UR/Level Zero flags, and normal process termination to reproduce runtime incidents.
 
-Query chunking deve ser avaliado quando a duração dos despachos, a distribuição de latências, a pressão de buffers de rota ou a estabilidade justificarem. Não adotar limites fixos de 200/500 ms por SO nem assumir que aumentar TdrDelay resolve a causa raiz.
+Query chunking should be evaluated when dispatch duration, latency distribution, route buffer pressure, or stability warrants it. Do not adopt fixed 200/500 ms limits per OS or assume that increasing TdrDelay addresses the root cause.
 
-## 5. Atenção densa, esparsa e pipeline Sol-Attn
+## 5. Dense attention, sparse attention, and the Sol-Attn pipeline
 
-### 5.1 Separação dos baselines
+### 5.1 Baseline separation
 
-| Caminho | Finalidade |
+| Path | Purpose |
 |---|---|
-| PyTorch SDPA XPU | Baseline denso do framework, sujeito ao despacho próprio do PyTorch |
-| CUTE FMHA denso | Baseline da infraestrutura matricial CUTE/SYCL no mesmo dispositivo |
-| Sol-Attn XPU | Atenção esparsa aproximada, com controles e implementação Intel |
-| Sol-Attn CUDA | Referência de algoritmo e integração, além de comparação relativa de eficiência |
-| Sol-Attn eager | Oracle de correção em shapes pequenos; inadequado como baseline de desempenho para sequências longas |
+| PyTorch SDPA XPU | Framework dense baseline, subject to PyTorch's own dispatch |
+| Dense CUTE FMHA | Baseline for CUTE/SYCL matrix infrastructure on the same device |
+| Sol-Attn XPU | Approximate sparse attention, with Intel's controls and implementation |
+| Sol-Attn CUDA | Algorithm and integration reference, plus relative efficiency comparison |
+| Sol-Attn eager | Correctness oracle for small shapes; unsuitable as a performance baseline for long sequences |
 
-Sol-Attn não é simplesmente uma atenção densa que ignora blocos. Ele combina atenção exata nos blocos selecionados e uma aproximação pooled da contribuição dos demais blocos, preservando sua participação no numerador e denominador conforme o algoritmo. Sinks, threshold, tail, coarse routing, top-k e token augmentation fazem parte do contrato de execução.
+Sol-Attn is not simply dense attention that ignores blocks. It combines exact attention on selected blocks with a pooled approximation of the contributions from remaining blocks, preserving their participation in the numerator and denominator according to the algorithm. Sinks, threshold, tail, coarse routing, top-k, and token augmentation are part of the execution contract.
 
-Referências: [Sol-Attn: Accelerating Video Generation Inference via On-the-Fly Sparsification](https://cspaper.org/openprint/20260728.0004v1.pdf) e [implementação CUDA do Comfy Kitchen](https://github.com/Comfy-Org/comfy-kitchen/blob/main/comfy_kitchen/backends/cuda/sage_attention/sol_attn.cu).
+References: [Sol-Attn: Accelerating Video Generation Inference via On-the-Fly Sparsification](https://cspaper.org/openprint/20260728.0004v1.pdf) and the [Comfy Kitchen CUDA implementation](https://github.com/Comfy-Org/comfy-kitchen/blob/main/comfy_kitchen/backends/cuda/sage_attention/sol_attn.cu).
 
-Não utilizar SDPA denso como fallback silencioso de uma chamada que exige semântica Sol/VSA. Caso o consumidor permita uma alternativa densa, ela deve ser uma política explícita do consumidor, não uma substituição interna implícita.
+Do not use dense SDPA as a silent fallback for a call requiring Sol/VSA semantics. If the consumer allows a dense alternative, it must be an explicit consumer policy, not an implicit internal substitution.
 
-### 5.2 Pipeline atual do Sol-Attn v2
+### 5.2 Current Sol-Attn v2 pipeline
 
-Há interfaces de compatibilidade baseadas em `prepare_with_controls` e `forward_cute_with_controls`, além do pipeline mais recente em `sol_attn_v2.py`. O provider XPU de referência utiliza `sol_attn` e `sol_attn_chunked` do v2. É necessário verificar o caminho efetivamente carregado pela wheel e pelo provider instalados.
+Compatibility interfaces based on `prepare_with_controls` and `forward_cute_with_controls` exist alongside the newer pipeline in `sol_attn_v2.py`. The reference XPU provider uses v2's `sol_attn` and `sol_attn_chunked`. Verify the path actually loaded by the installed wheel and provider.
 
 ```mermaid
 flowchart TD
-    Q[Q / K / V ou produtor em chunks]
+    Q[Q / K / V or chunked producer]
     P[prepare_carriers]
     S[centroid_scores]
     R[pooled_routes]
     T{token_aug != 0?}
     F[forward_cute_prepared]
-    A[Centroides de grupos de tokens]
-    H[Histograma e corte]
-    I[Seleção, ordenação e merge]
+    A[Token group centroids]
+    H[Histogram and cutoff]
+    I[Selection, sorting and merge]
     E[Forward selected]
     M[Forward prepared split]
-    O[Saída]
+    O[Output]
     Q --> P --> S --> R --> T
-    T -->|Não| F --> O
-    T -->|Sim| A --> H --> I --> E --> M --> O
+    T -->|No| F --> O
+    T -->|Yes| A --> H --> I --> E --> M --> O
 ```
 
-A decomposição permite medir separadamente custos de preparação de carriers, score de centroides, roteamento, token augmentation e mainloop. Também sugere oportunidades de reduzir materializações intermediárias. Entretanto, a existência de múltiplos operadores não prova que eles dominem a latência; as etapas podem ter custos relativamente pequenos diante de GEMM, mainloop ou sincronização.
+This decomposition enables separate measurement of carrier preparation, centroid scoring, routing, token augmentation, and mainloop costs. It also suggests opportunities to reduce intermediate materializations. However, the existence of multiple operators does not prove that they dominate latency; these stages may have relatively small costs compared with GEMM, the mainloop, or synchronization.
 
-O contrato público documentado para Sol-Attn BMG é BF16, BTHD, D128, sem causalidade, masks, GQA ou cross-attention genérica. Suporte eventualmente presente em interfaces internas deve ser testado e promovido explicitamente, sem ampliar a API por presunção.
+The documented public contract for BMG Sol-Attn is BF16, BTHD, D128, without causality, masks, GQA, or generic cross-attention. Any support present in internal interfaces must be tested and explicitly promoted, without expanding the API based on assumptions.
 
-### 5.3 Invariantes de online softmax
+### 5.3 Online softmax invariants
 
-Para duas partições com máximos `m1`, `m2`, normalizadores `l1`, `l2` e acumuladores de valores não normalizados `o1`, `o2`, a combinação estável é:
+For two partitions with maxima `m1`, `m2`, normalizers `l1`, `l2`, and unnormalized value accumulators `o1`, `o2`, the stable combination is:
 
 $$
 m = \max(m_1,m_2)
@@ -280,171 +280,171 @@ $$
 o = e^{m_1-m}o_1+e^{m_2-m}o_2,\qquad y=o/l
 $$
 
-Essa propriedade permite combinar partições KV ou fases exatas/aproximadas sem materializar a matriz completa de scores, desde que a contribuição pooled, índices globais e regras de seleção originais sejam mantidos. Alterações de ordem de acumulação podem modificar arredondamento; equivalência matemática não implica identidade bit a bit.
+This property enables combining KV partitions or exact/approximate phases without materializing the complete score matrix, provided the pooled contribution, global indices, and original selection rules are maintained. Changes to accumulation order may alter rounding; mathematical equivalence does not imply bitwise identity.
 
-O oracle deve usar a mesma versão algorítmica e os mesmos controles. O caminho legado anterior ao v2 não deve ser tratado automaticamente como referência equivalente, especialmente com token augmentation e carriers quantizados.
+The oracle must use the same algorithm version and controls. The legacy pre-v2 path should not automatically be treated as an equivalent reference, especially with token augmentation and quantized carriers.
 
-## 6. Catálogo de hipóteses de otimização
+## 6. Catalog of optimization hypotheses
 
-As intervenções abaixo constituem um backlog técnico condicionado à evidência. Não representam patches obrigatórios nem devem ser executadas em paralelo antes de estabilizar o baseline.
+The interventions below constitute an evidence-dependent technical backlog. They are not mandatory patches and should not be executed in parallel before stabilizing the baseline.
 
-### 6.1 Layout, vistas strided e zero-copy
+### 6.1 Layout, strided views, and zero-copy
 
-O pipeline de atenção pode receber QKV provenientes de projeções fundidas, vistas com strides específicos, formatos BHLD/BHSD ou BTHD. Alguns caminhos atuais de CUTE D128 já aceitam layouts do MiniMax H3; o v2 aceita determinadas vistas com última dimensão contígua, e `sol_attn_chunked` já possui integração com o produtor QKV segmentado. Assim, a investigação deve localizar materializações ainda presentes, e não reimplementar suporte existente.
+The attention pipeline may receive QKV from fused projections, views with specific strides, and BHLD/BHSD or BTHD formats. Some current CUTE D128 paths already accept MiniMax H3 layouts; v2 accepts certain views with a contiguous last dimension, and `sol_attn_chunked` already integrates with the chunked QKV producer. The investigation must therefore locate remaining materializations rather than reimplement existing support.
 
-Para B=1, H=56, D=128 e BF16 (2 bytes por elemento), três cópias completas de Q, K e V ocupariam, teoricamente:
+For B=1, H=56, D=128, and BF16 (2 bytes per element), three complete copies of Q, K, and V would theoretically occupy:
 
 $$
 M_{QKV} = 3\times B\times T\times H\times D\times 2\;\text{bytes}
 $$
 
-| Tokens (T) | Memória de três cópias (GiB, aproximada) |
+| Tokens (T) | Memory for three copies (approximate GiB) |
 |---:|---:|
-| 32.768 | 1,3125 |
-| 64.277 | 2,5746 |
-| 73.493 | 2,9437 |
+| 32,768 | 1.3125 |
+| 64,277 | 2.5746 |
+| 73,493 | 2.9437 |
 
-Esses números representam o tamanho das cópias hipotéticas, não a economia já obtida ou a VRAM observada no workflow. O pico real depende de quais tensores são materializados, sua vida útil e coexistência com pesos e buffers. O [ComfyUI #15536](https://github.com/Comfy-Org/ComfyUI/issues/15536) documenta sensibilidade a uma cópia adicional de V, mas não estabelece que ela permaneça na revisão em uso.
+These figures represent the size of hypothetical copies, not savings already achieved or VRAM observed in the workflow. The actual peak depends on which tensors are materialized, their lifetimes, and their coexistence with weights and buffers. [ComfyUI #15536](https://github.com/Comfy-Org/ComfyUI/issues/15536) documents sensitivity to an additional copy of V, but does not establish that it remains in the revision in use.
 
-**Investigação:** identificar `contiguous`, `clone`, `reshape` com cópia, `transpose` seguido de repack, quantização e transferências; registrar bytes, shape, strides, storage offset, duração e vida útil.
+**Investigation:** identify `contiguous`, `clone`, copying `reshape` operations, `transpose` followed by repacking, quantization, and transfers; record bytes, shape, strides, storage offset, duration, and lifetime.
 
-**Intervenção possível:** ampliar o contrato de entrada de um operador para aceitar uma vista strided, respeitando a última dimensão, alinhamento de base e strides, limites e requisitos reais das instruções 2D load/store. `stride(-1) == 1` isoladamente não é um teste suficiente. Se não for elegível, preservar o caminho atual de layout. Também considerar eliminar uma conversão no produtor que já percorre os dados, quando essa for a fronteira correta.
+**Possible intervention:** extend an operator's input contract to accept a strided view, respecting the last dimension, base and stride alignment, limits, and actual 2D load/store instruction requirements. `stride(-1) == 1` alone is not a sufficient test. If ineligible, preserve the current layout path. Also consider eliminating a conversion in a producer that already traverses the data, when that is the correct responsibility boundary.
 
-**Gate:** redução efetiva de cópias ou pico de memória, correção preservada para layouts suportados, sem regressão no caminho contíguo e com ganho end-to-end quando aplicável.
+**Gate:** effective reduction in copies or peak memory, preserved correctness for supported layouts, no regression on the contiguous path, and end-to-end improvement where applicable.
 
-### 6.2 Alocação, fragmentação e workspace
+### 6.2 Allocation, fragmentation, and workspace
 
-O caching allocator XPU já recicla alocações e pode evitar parte do custo de temporários. O caso de OOM ao solicitar 2,33 GiB descrito no [LLM Scaler #730](https://github.com/intel/llm-scaler/issues/730) justifica estudar a pressão de memória, mas não comprova que a causa exclusiva seja fragmentação, cópias QKV ou ausência de workspace persistente.
+The XPU caching allocator already recycles allocations and may avoid part of the cost of temporaries. The OOM case when requesting 2.33 GiB described in [LLM Scaler #730](https://github.com/intel/llm-scaler/issues/730) justifies studying memory pressure, but does not establish fragmentation, QKV copies, or the absence of a persistent workspace as the sole cause.
 
-Medir memória alocada e reservada, capacidade de atender grandes alocações, picos transitórios, residência real, shared memory do WDDM, eventos de offload, vida útil de intermediários e concorrência. Considerar separadamente fragmentação do allocator, pressão de residência e limites do driver.
+Measure allocated and reserved memory, the ability to satisfy large allocations, transient peaks, actual residency, WDDM shared memory, offload events, intermediate lifetimes, and concurrency. Consider allocator fragmentation, residency pressure, and driver limits separately.
 
-Caso os dados justifiquem, avaliar um workspace controlado pelo chamador, representado por `at::Tensor` ou tensores scratch do Torch. A alternativa deve:
+If the data warrants it, evaluate a caller-controlled workspace represented by `at::Tensor` or Torch scratch tensors. The alternative must:
 
-- preservar ownership e integração com o allocator existente;
-- associar a reutilização a dispositivo, stream, tipo, tamanho e contrato;
-- impedir sobreposição insegura de chamadas e reutilização antes da conclusão de trabalho assíncrono;
-- manter limites de retenção, liberação/trim quando necessário e compatibilidade com AIMDO;
-- medir pico, fragmentação e latência de alocação antes e depois.
+- preserve ownership and integration with the existing allocator;
+- associate reuse with device, stream, type, size, and contract;
+- prevent unsafe overlapping calls and reuse before asynchronous work completes;
+- maintain retention limits, release/trim when necessary, and AIMDO compatibility;
+- measure peak memory, fragmentation, and allocation latency before and after.
 
-Não utilizar ponteiro estático global ou impor workspace dimensionado para o maior caso em todas as gerações. Um novo operador auxiliar pode receber workspace sem alterar o schema dos operadores já publicados.
+Do not use a static global pointer or impose a workspace sized for the largest case on every generation. A new auxiliary operator may accept a workspace without changing already published operator schemas.
 
-O [`torch.xpu.memory.MemPool(no_split=True)`](https://docs.pytorch.org/docs/stable/generated/torch.xpu.memory.MemPool.html), documentado para versões mais recentes do Torch, impede a divisão de determinados segmentos em cache para satisfazer alocações menores. Não elimina toda fragmentação, nem garante ausência de OOM. Seu uso será avaliado somente em ambiente com suporte validado (Torch 2.15+ na linha considerada), mediante feature detection e comparação com o allocator padrão. A criação de pools separados pode aumentar a retenção e o pico de memória.
+[`torch.xpu.memory.MemPool(no_split=True)`](https://docs.pytorch.org/docs/stable/generated/torch.xpu.memory.MemPool.html), documented for newer Torch versions, prevents certain cached segments from being split to satisfy smaller allocations. It does not eliminate all fragmentation or guarantee the absence of OOM. Its use will be evaluated only in an environment with validated support (Torch 2.15+ in the release line under consideration), through feature detection and comparison with the default allocator. Separate pools may increase retention and peak memory.
 
-### 6.3 Preparação e roteamento do Sol-Attn
+### 6.3 Sol-Attn preparation and routing
 
-Se o profiling confirmar custo relevante entre `centroid_scores` e `pooled_routes`, a intervenção inicial preferida é uma fusão limitada que elimine, quando possível, a escrita e a releitura global de scores intermediários. Ela deve manter a API pública e preservar o mainloop existente.
+If profiling confirms a significant cost between `centroid_scores` and `pooled_routes`, the preferred initial intervention is a limited fusion that eliminates global writes and subsequent reads of intermediate scores where possible. It must maintain the public API and preserve the existing mainloop.
 
 ```mermaid
 flowchart LR
-    C[prepare_carriers] --> F[prepare_route: variante candidata]
-    F --> M[Mainloop atual]
-    C --> S[centroid_scores: referência]
-    S --> R[pooled_routes: referência]
+    C[prepare_carriers] --> F[prepare_route: candidate variant]
+    F --> M[Current mainloop]
+    C --> S[centroid_scores: reference]
+    S --> R[pooled_routes: reference]
     R --> M
 ```
 
-A variante candidata deve produzir o estado consumido pelo forward atual, mantendo controles, seleção de blocos, contribuições pooled e token augmentation. A fusão pode exigir reduções, top-k, armazenamento auxiliar ou recomputação; portanto, não é necessariamente um patch trivial. Se a fusão aumentar pressão de GRF, reduzir ocupação ou duplicar trabalho a ponto de perder desempenho, deverá ser revista ou descartada.
+The candidate variant must produce the state consumed by the current forward path, maintaining controls, block selection, pooled contributions, and token augmentation. Fusion may require reductions, top-k, auxiliary storage, or recomputation; it is therefore not necessarily a trivial patch. If fusion increases GRF pressure, reduces occupancy, or duplicates enough work to lose performance, revise or discard it.
 
-Antes de escrever um novo operador, investigar as políticas existentes de roteamento inline, compartilhamento de rotas, prefetch de KV roteado, double buffering de máscaras e loads cacheable, quando presentes na revisão compilada. Exemplos de símbolos a localizar na família Sol-Attn incluem `SOL_ATTN_INLINE_ROUTE`, `SOL_ATTN_SHARED_INLINE_ROUTE`, `SOL_ATTN_PREFETCH_ROUTED_KV`, `SOL_ATTN_DOUBLE_BUFFER_ROUTE_MASKS` e políticas de loads KV. A disponibilidade e o efeito desses controles devem ser comprovados no código selecionado.
+Before writing a new operator, investigate existing inline routing, shared routes, routed KV prefetch, mask double buffering, and cacheable load policies, where present in the compiled revision. Examples of symbols to locate in the Sol-Attn family include `SOL_ATTN_INLINE_ROUTE`, `SOL_ATTN_SHARED_INLINE_ROUTE`, `SOL_ATTN_PREFETCH_ROUTED_KV`, `SOL_ATTN_DOUBLE_BUFFER_ROUTE_MASKS`, and KV load policies. Verify the availability and effect of these controls in the selected code.
 
-Fusão mais ampla, roteamento on-the-fly ou eliminação de uma matriz de rotas devem ser avaliados apenas se o pipeline real ainda materializar estruturas que dominam custo ou memória. Preservar o v2 não modificado como referência A/B; não utilizar a implementação anterior como fallback se ela não representar a mesma semântica.
+Broader fusion, on-the-fly routing, or elimination of a route matrix should be evaluated only if the actual pipeline still materializes structures that dominate cost or memory usage. Preserve unmodified v2 as the A/B reference; do not use the previous implementation as a fallback if it does not represent the same semantics.
 
-### 6.4 Mainloop, tiling, GRF e chunking
+### 6.4 Mainloop, tiling, GRF, and chunking
 
-Se o mainloop dominar o tempo, priorizar a avaliação de:
+If the mainloop dominates execution time, prioritize evaluating:
 
-- geometria de tiles Q/K/V por SKU e shape;
-- prefetch, instruções de carga 2D, reutilização de SLM e double buffering;
-- modos de 128 e 256 GRF, spill e ocupação efetiva;
-- balanceamento de workgroups em função da densidade real dos blocos selecionados;
-- limites de quantidade de query blocks por dispatch e duração máxima observada.
+- Q/K/V tile geometry by SKU and shape;
+- prefetch, 2D load instructions, SLM reuse, and double buffering;
+- 128 and 256 GRF modes, spill, and actual occupancy;
+- workgroup load balancing according to the actual density of selected blocks;
+- limits on the number of query blocks per dispatch and maximum observed duration.
 
-Distinguir quatro tipos de chunking, pois não são intercambiáveis:
+Distinguish four types of chunking, as they are not interchangeable:
 
-| Tipo | Finalidade | Invariante |
+| Type | Purpose | Invariant |
 |---|---|---|
-| QKV producer chunking | Reduzir temporários da projeção QKV | Preservar representação produzida e posição dos tokens |
-| Query chunking | Processar subconjuntos de queries | Usar índices globais, sinks, controles e KV corretos |
-| KV chunking | Particionar chaves e valores | Combinar estados de online softmax corretamente |
-| Routing chunking | Limitar estruturas auxiliares de seleção | Preservar a política de roteamento e decisões dependentes de contexto |
+| QKV producer chunking | Reduce QKV projection temporaries | Preserve the produced representation and token positions |
+| Query chunking | Process subsets of queries | Use correct global indices, sinks, controls, and KV |
+| KV chunking | Partition keys and values | Combine online softmax states correctly |
+| Routing chunking | Limit auxiliary selection structures | Preserve routing policy and context-dependent decisions |
 
-O fato de o produtor já ser segmentado não demonstra que os despachos de atenção tenham duração adequada. Uma estratégia de bounded fusion permite reduzir custos de preparação sem produzir um único dispatch excessivamente longo.
+The fact that the producer is already chunked does not demonstrate that attention dispatches have appropriate durations. A bounded fusion strategy can reduce preparation costs without producing a single excessively long dispatch.
 
-O tamanho de chunk deve ser derivado de medições e das restrições de tiles e workspace, não de um limite universal presumido de TDR. Testar efeitos sobre latência total, memória, throughput e duração p95/máxima por launch. Registrar se falhas de driver foram eliminadas, reduzidas ou permanecem; chunking não é garantia de estabilidade.
+Chunk size must be derived from measurements and tile and workspace constraints, not from an assumed universal TDR limit. Test effects on total latency, memory, throughput, and p95/maximum launch duration. Record whether driver failures were eliminated, reduced, or remain; chunking is not a stability guarantee.
 
-### 6.5 GEMMs INT8, ConvRot, FP8 e dispatch N-D
+### 6.5 INT8 GEMMs, ConvRot, FP8, and N-D dispatch
 
-Um checkpoint armazenado em INT8 não garante que todas as multiplicações sejam executadas em INT8. Conversões de layout, dtypes, scales, formatos de quantização e restrições de shape podem encaminhar operações ao caminho float ou eager.
+A checkpoint stored in INT8 does not guarantee that every multiplication is executed in INT8. Layout conversions, dtypes, scales, quantization formats, and shape constraints may route operations to float or eager paths.
 
-O projeto comunitário [`igerry/comfyui-b70-xpu`](https://github.com/igerry/comfyui-b70-xpu) reportou melhorias ao normalizar ativações N-D para matrizes 2D elegíveis ao GEMM INT8. Esse achado torna prioritário identificar o backend e os operadores efetivamente chamados, especialmente em FFNs de DiTs, antes de concluir que atenção é o único alvo de otimização.
+The community project [`igerry/comfyui-b70-xpu`](https://github.com/igerry/comfyui-b70-xpu) reported improvements from normalizing N-D activations into 2D matrices eligible for INT8 GEMM. This finding makes it a priority to identify the actual backend and operators invoked, especially in DiT FFNs, before concluding that attention is the sole optimization target.
 
-**Investigação:** contabilizar chamadas nativas e fallbacks, shape original, formato quantizado, bytes de quantização/reorder, GEMM e epílogo separadamente. Verificar se o provider da revisão b4 já atende as entradas N-D em questão.
+**Investigation:** count native calls and fallbacks, original shape, quantized format, quantization/reorder bytes, GEMM, and epilogue separately. Verify whether the b4 provider already handles the N-D inputs in question.
 
-**Intervenção possível:** normalizar as dimensões de lote e sequência em uma visão 2D preservando a última dimensão K; chamar o operador quantizado e restaurar o shape de saída. A transformação só é válida quando scales, bias, grupos de quantização, strides e broadcasting mantêm a semântica. Se o reshape materializar uma cópia cara ou alterar a semântica, utilizar outro caminho validado. Não remover o fallback existente.
+**Possible intervention:** normalize batch and sequence dimensions into a 2D view while preserving the last dimension K; invoke the quantized operator and restore the output shape. This transformation is valid only if scales, bias, quantization groups, strides, and broadcasting retain their semantics. If reshaping materializes an expensive copy or changes semantics, use another validated path. Do not remove the existing fallback.
 
-Caso GEMM seja o bucket dominante, comparar oneDNN e CUTE onde disponíveis, medir reorders, quantização/dequantização, fusão de epílogos, cache de primitivas e formatos W4A8/ConvRot conforme os contratos reais. A modificação deve ocorrer na camada que possui a responsabilidade pelo problema: provider para elegibilidade, kernel para execução nativa, modelo para política de quantização dependente de arquitetura.
+If GEMM is the dominant bucket, compare oneDNN and CUTE where available, measure reorders, quantization/dequantization, epilogue fusion, primitive caching, and W4A8/ConvRot formats according to actual contracts. The modification must occur in the layer responsible for the issue: provider for eligibility, kernel for native execution, model for architecture-dependent quantization policy.
 
-### 6.6 Cópias host-device, residência e pinned memory
+### 6.6 Host-device copies, residency, and pinned memory
 
-Separar o custo H2D/D2H do custo interno de kernel. Relatos Linux de pinned memory na B70 apontam ganho expressivo de largura de banda em ambientes comunitários (1,9 para 26,8 GB/s em um teste). Não transferir automaticamente esses resultados para Windows WDDM ou para workflows com pesos já residentes.
+Separate H2D/D2H costs from internal kernel costs. Linux reports of pinned memory on B70 indicate significant bandwidth gains in community environments (1.9 to 26.8 GB/s in one test). Do not automatically transfer these results to Windows WDDM or workflows with already resident weights.
 
-Avaliar pinned memory e sobreposição de transferências somente quando o profiling identificar streaming ou movimentação CPU–GPU significativa. Considerar limites de RAM, páginas fixadas, comportamento do driver, alocador AIMDO e pressão de memória. Um limiar de 64 GB de RAM, por exemplo, não deve ser transformado em regra universal sem validação.
+Evaluate pinned memory and transfer overlap only when profiling identifies significant CPU–GPU streaming or movement. Consider RAM limits, pinned pages, driver behavior, the AIMDO allocator, and memory pressure. A 64 GB RAM threshold, for example, should not become a universal rule without validation.
 
-### 6.7 Fusão de operadores auxiliares e determinismo
+### 6.7 Auxiliary operator fusion and determinism
 
-RMSNorm, RoPE, modulação, AdaLN e epílogos podem constituir oportunidades de reduzir lançamentos e tráfego de memória. O código de referência já contém diversas fusões. Avaliar as operações não cobertas e as fusões existentes antes de introduzir novas.
+RMSNorm, RoPE, modulation, AdaLN, and epilogues may offer opportunities to reduce launches and memory traffic. The reference code already contains several fusions. Evaluate uncovered operations and existing fusions before introducing new ones.
 
-Há relatos comunitários de alteração de reprodutibilidade frame a frame com `OMNIXPU_ADALN_FUSED` e `OMNIXPU_BLOCK_FUSED`. Medir determinismo, qualidade e latência com flags isoladas, mantendo defaults atuais até existir evidência de necessidade de mudança. Se o contrato exigir determinismo estrito, respeitá-lo; se aceitar diferenças de arredondamento, aplicar tolerâncias e testes perceptuais adequados em vez de exigir igualdade byte a byte indiscriminadamente.
+Community reports describe changes in frame-by-frame reproducibility with `OMNIXPU_ADALN_FUSED` and `OMNIXPU_BLOCK_FUSED`. Measure determinism, quality, and latency with isolated flags, retaining current defaults until evidence establishes a need for change. If the contract requires strict determinism, respect it; if it accepts rounding differences, apply appropriate tolerances and perceptual tests rather than indiscriminately requiring byte-for-byte equality.
 
-### 6.8 Investigações futuras, fora do escopo inicial
+### 6.8 Future investigations outside the initial scope
 
-| Tema | Condição de entrada |
+| Topic | Entry condition |
 |---|---|
-| `int8_qk` residual e `int8_pv` | Caminho BF16 estabilizado; benefício mensurável, validação numérica e perceptual, impacto de GRF/spill conhecido |
-| XPUGraph / captura parcial | Overhead de launch/host comprovado e compatibilidade de operadores, pools, endereços e streams demonstrada |
-| Modernização de bindings | Graph breaks, problemas de SymInts ou incompatibilidade de custom operators reproduzidos |
-| LibTorch Stable ABI | Cobertura XPU e acesso à fila/stream confirmados; matriz de integração validada |
-| Separação de biblioteca SYCL e wrapper Torch | Ganho de manutenção/empacotamento comprovado, sem comprometer ABI, ownership ou desempenho |
+| Residual `int8_qk` and `int8_pv` | Stabilized BF16 path; measurable benefit, numerical and perceptual validation, known GRF/spill impact |
+| XPUGraph / partial capture | Demonstrated launch/host overhead and established compatibility of operators, pools, addresses, and streams |
+| Binding modernization | Reproduced graph breaks, SymInt issues, or custom operator incompatibility |
+| LibTorch Stable ABI | Confirmed XPU coverage and queue/stream access; validated integration matrix |
+| Separation of SYCL library and Torch wrapper | Demonstrated maintenance/packaging benefit without compromising ABI, ownership, or performance |
 
-Os resultados de quantização de atenção obtidos em GPUs NVIDIA SM89/SM120 são hipóteses de transferência, não metas de Xe2. Quantizar resíduos ou P/V aumenta a complexidade do mainloop e pode agravar a pressão de registradores. Manter opt-in e tratar como alteração de precisão quando modificar o envelope numérico do algoritmo.
+Attention quantization results obtained on NVIDIA SM89/SM120 GPUs are transfer hypotheses, not Xe2 targets. Quantizing residuals or P/V increases mainloop complexity and may worsen register pressure. Keep it opt-in and treat it as a precision change whenever it modifies the algorithm's numerical envelope.
 
-A captura XPUGraph exige atenção a buffers estáveis, alocações durante replay, sincronização e suporte de cada operador. Estratégias de captura parcial/PIECEWISE devem ser consideradas experimentalmente, não assumidas como uma funcionalidade pronta do stack atual. A fronteira C com um `sycl::queue*` também não elimina por si só dependências binárias do ecossistema C++/SYCL.
+XPUGraph capture requires attention to stable buffers, allocations during replay, synchronization, and support for each operator. Partial/PIECEWISE capture strategies should be considered experimentally, not assumed to be a ready-to-use feature of the current stack. A C boundary with a `sycl::queue*` does not by itself eliminate binary dependencies on the C++/SYCL ecosystem.
 
-## 7. Incidentes conhecidos e critérios para correção
+## 7. Known incidents and correction criteria
 
-Problemas reportados no ecossistema devem integrar o inventário de riscos, mas não constituem autorização para aplicar patches preventivos. Para cada relato, registrar a versão afetada, hardware, SO, driver, condição de reprodução e eventual correção upstream.
+Reported ecosystem issues must be included in the risk inventory, but do not authorize preventive patches. For each report, record the affected version, hardware, OS, driver, reproduction conditions, and any upstream fix.
 
-| Relato | Evidência e limite | Ação condicionada |
+| Report | Evidence and limitations | Conditional action |
 |---|---|---|
-| OOM em alocação de 2,33 GiB no H3 — [LLM Scaler #730](https://github.com/intel/llm-scaler/issues/730) | Evidência de pressão de memória em outro ambiente; causa exata pode envolver alocações, residência ou layout | Reproduzir com baseline b4 e decompor memória antes de modificar allocator |
-| Corrida assíncrona pós-`make_prefetch_queue()` — [LLM Scaler #730](https://github.com/intel/llm-scaler/issues/730) | Reproduzida historicamente no ComfyUI 0.31; alterações no prefetch a partir de 0.34 e testes posteriores em 0.43 não reproduziram a condição original | Não adicionar `torch.xpu.synchronize()` preventivamente; se reproduzir, investigar dependências entre streams e eventos |
-| Retenção de WDDM Shared Memory pelo prefix cache — [ComfyUI #16463](https://github.com/Comfy-Org/ComfyUI/issues/16463) | Relato em A770/Qwen-Image, relacionado a cache de host e `MAX_PINNED_MEMORY`; não é defeito demonstrado do kernel | Verificar retenção após liberação do cache na configuração real; corrigir na camada ComfyUI/provider responsável se necessário |
-| Cópia de V — [ComfyUI #15536](https://github.com/Comfy-Org/ComfyUI/issues/15536) | Regressão histórica de memória associada a `v.clone()` | Verificar se a cópia permanece e se é necessária por aliasing ou lifetime |
-| Fallback INT8 N-D — [comfyui-b70-xpu](https://github.com/igerry/comfyui-b70-xpu) | Melhoria comunitária em modelos específicos; provider b4 pode já cobrir casos reportados | Instrumentar despacho, reproduzir e corrigir somente contratos ainda rejeitados |
-| Fusões AdaLN/bloco e determinismo — [comfyui-b70-xpu](https://github.com/igerry/comfyui-b70-xpu) | Diferenças numéricas reportadas com seed fixa | Testar flags isoladamente, sem mudar defaults preventivamente |
-| TDR, hangs e `DEVICE_LOST` — [LLM Scaler #730](https://github.com/intel/llm-scaler/issues/730) | Falhas podem decorrer de vários mecanismos, inclusive sem OOM | Correlacionar duração de launch, eventos de driver e dependências; isolar reprodução |
-| Spilling e correção do compilador — [Intel LLVM #22240](https://github.com/intel/llvm/issues/22240), [vLLM #61300](https://github.com/vllm-project/vllm/issues/61300) | Regressões específicas de outras cargas e revisões | Registrar toolchain; testar ISA e saída numérica dos operadores afetados por upgrades |
+| OOM on a 2.33 GiB allocation in H3 — [LLM Scaler #730](https://github.com/intel/llm-scaler/issues/730) | Evidence of memory pressure in another environment; exact cause may involve allocations, residency, or layout | Reproduce against baseline b4 and break down memory usage before modifying the allocator |
+| Asynchronous race after `make_prefetch_queue()` — [LLM Scaler #730](https://github.com/intel/llm-scaler/issues/730) | Historically reproduced in ComfyUI 0.31; prefetch changes starting with 0.34 and subsequent tests in 0.43 did not reproduce the original condition | Do not add `torch.xpu.synchronize()` preventively; if reproduced, investigate stream and event dependencies |
+| WDDM Shared Memory retention by prefix cache — [ComfyUI #16463](https://github.com/Comfy-Org/ComfyUI/issues/16463) | Report on A770/Qwen-Image related to host cache and `MAX_PINNED_MEMORY`; not a demonstrated kernel defect | Check retention after cache release in the actual configuration; fix in the responsible ComfyUI/provider layer if necessary |
+| V copy — [ComfyUI #15536](https://github.com/Comfy-Org/ComfyUI/issues/15536) | Historical memory regression associated with `v.clone()` | Verify whether the copy remains and is required for aliasing or lifetime |
+| N-D INT8 fallback — [comfyui-b70-xpu](https://github.com/igerry/comfyui-b70-xpu) | Community improvement on specific models; b4 provider may already cover the reported cases | Instrument dispatch, reproduce, and fix only contracts still rejected |
+| AdaLN/block fusions and determinism — [comfyui-b70-xpu](https://github.com/igerry/comfyui-b70-xpu) | Numerical differences reported with a fixed seed | Test flags in isolation without changing defaults preventively |
+| TDR, hangs, and `DEVICE_LOST` — [LLM Scaler #730](https://github.com/intel/llm-scaler/issues/730) | Failures may arise from multiple mechanisms, including without OOM | Correlate launch duration, driver events, and dependencies; isolate reproduction |
+| Compiler spilling and correctness — [Intel LLVM #22240](https://github.com/intel/llvm/issues/22240), [vLLM #61300](https://github.com/vllm-project/vllm/issues/61300) | Regressions specific to other workloads and revisions | Record toolchain; test ISA and numerical output of operators affected by upgrades |
 
-A sincronização global depois de prefetch pode esconder uma corrida, mas também eliminar sobreposição e reduzir throughput. Se uma corrida for reproduzida, preferir dependências explícitas de eventos/streams ou corrigir lifetime quando essa for a causa. Manter a barreira global somente como instrumento de diagnóstico ou workaround validado e isolado.
+Global synchronization after prefetch may conceal a race but also eliminate overlap and reduce throughput. If a race is reproduced, prefer explicit event/stream dependencies or fix lifetime when that is the cause. Retain the global barrier only as a diagnostic instrument or a validated, isolated workaround.
 
-Um workaround de prefix cache pode recusar armazenamento CPU quando a capacidade de pinned memory for inadequada, mas essa decisão pertence ao componente proprietário do cache e exige avaliação de recomputação, latência e semântica. Não introduzir o tratamento em um kernel genérico.
+A prefix cache workaround may reject CPU storage when pinned memory capacity is inadequate, but that decision belongs to the component owning the cache and requires evaluation of recomputation, latency, and semantics. Do not introduce this handling into a generic kernel.
 
-## 8. Arquitetura proposta: variantes de implementação e contratos
+## 8. Proposed architecture: implementation variants and contracts
 
-### 8.1 Desenho evolutivo
+### 8.1 Evolutionary design
 
 ```mermaid
 flowchart TD
-    API[API pública existente: Kitchen / Torch ops]
-    VAL[Normalização e validação do contrato]
-    SEL[Seletor interno de implementação]
-    POL[Políticas estáticas upstream: kernel-policy-v1.json / codegen]
-    CAP[Capacidades disponíveis no artefato]
-    ACC[Evidências de aceitação por contrato e plataforma]
-    OLD[Implementação atual de referência]
-    OPT[Implementação otimizada aceita]
-    EXP[Implementação experimental opt-in]
-    PRIM[Primitivas compartilhadas: CUTE / SYCL-TLA / ESIMD / oneDNN]
+    API[Existing public API: Kitchen / Torch ops]
+    VAL[Contract normalization and validation]
+    SEL[Internal implementation selector]
+    POL[Upstream static policies: kernel-policy-v1.json / codegen]
+    CAP[Capabilities available in the artifact]
+    ACC[Acceptance evidence by contract and platform]
+    OLD[Current reference implementation]
+    OPT[Accepted optimized implementation]
+    EXP[Opt-in experimental implementation]
+    PRIM[Shared primitives: CUTE / SYCL-TLA / ESIMD / oneDNN]
     GPU[Torch XPU stream / UR / Level Zero / GPU]
     API --> VAL --> SEL
     POL --> SEL
@@ -459,531 +459,531 @@ flowchart TD
     PRIM --> GPU
 ```
 
-A arquitetura preserva as APIs do Kitchen e os schemas Torch existentes. A escolha de variante ocorre internamente, por operador. Não haverá uma API específica do H3, nem um segundo dispatcher externo concorrendo com o Kitchen.
+The architecture preserves Kitchen APIs and existing Torch schemas. Variant selection occurs internally, per operator. There will be no H3-specific API or second external dispatcher competing with Kitchen.
 
-### 8.2 Política estática: fonte única de configuração
+### 8.2 Static policy: single source of configuration
 
-Reutilizar `policies/kernel-policy-v1.json` e `policy_codegen.py` da revisão upstream de referência. O manifesto e seu codegen governam as políticas estáticas de hardware/build, incluindo targets AOT, defaults, status de suporte e controles de tuning. O inventário da revisão deverá confirmar a disponibilidade dos aproximadamente 23 controles de build identificados e sua associação aos respectivos operadores e SKUs.
+Reuse `policies/kernel-policy-v1.json` and `policy_codegen.py` from the reference upstream revision. The manifest and its codegen govern static hardware/build policies, including AOT targets, defaults, support status, and tuning controls. The revision inventory must confirm the availability of the approximately 23 identified build controls and their association with their respective operators and SKUs.
 
-Auditar o cabeçalho gerado pelo codegen (por exemplo, `kernel_tuning_overrides.h`, se presente na revisão), o mapeamento de PCI ID para SKU e a ligação de cada controle ao operador realmente compilado. Catalogar por parâmetro: valor padrão, domínio permitido, target, fase de resolução (build/runtime), operador, restrições e custo de recompilação. Rotas inline, geometria de tiles, prefetch e cargas 2D são candidatos de inventário, não controles necessariamente disponíveis para toda variante.
+Audit the header generated by codegen (for example, `kernel_tuning_overrides.h`, if present in the revision), PCI ID to SKU mapping, and each control's connection to the operator actually compiled. Catalog each parameter: default value, allowed domain, target, resolution phase (build/runtime), operator, constraints, and recompilation cost. Inline routes, tile geometry, prefetch, and 2D loads are inventory candidates, not necessarily available controls for every variant.
 
-Não criar um manifesto paralelo que replique tiles, GRF, subgrupos ou defaults de hardware. Se for necessário registrar uma nova variante, integrar seus parâmetros à política existente no ponto adequado e manter os valores de outros targets intactos. Distinguir valores de compilação AOT de parâmetros selecionáveis em runtime.
+Do not create a parallel manifest replicating tiles, GRF, subgroups, or hardware defaults. If a new variant must be registered, integrate its parameters into the existing policy at the appropriate point and keep other targets' values intact. Distinguish AOT compilation values from runtime-selectable parameters.
 
-A alteração de um parâmetro resolvido em build exige recompilar o artefato afetado. O espaço de busca de tuning deve ser reduzido por profiling; não realizar varredura combinatória indiscriminada dos controles de compilação.
+Changing a build-time parameter requires recompiling the affected artifact. The tuning search space should be reduced through profiling; do not perform indiscriminate combinatorial sweeps of compilation controls.
 
-### 8.3 Contrato dinâmico de execução
+### 8.3 Dynamic execution contract
 
-O contrato deve complementar, não duplicar, o manifesto. É composto pelos metadados de uma chamada concreta e pela identidade/capacidade do artefato em execução.
+The contract must complement, not duplicate, the manifest. It comprises the metadata of a concrete call and the identity/capability of the artifact being executed.
 
-| Dimensão | Exemplos |
+| Dimension | Examples |
 |---|---|
-| Identidade do operador | Sol-Attn v2, CUTE FMHA, INT8 linear, RMSNorm |
-| Dispositivo | Target AOT, família/SKU, device efetivamente selecionado |
-| Precisão | Dtype de entrada/saída, acumulador, quantização, scales |
-| Geometria | B, H, Tq, Tk, D; M/K/N em GEMMs |
-| Layout | Strides, storage offset, alinhamento, formato packed, aliasing permitido |
-| Controles | `tau`, sinks, top-k, tail, coarse gate, `token_aug`, block lengths |
-| Plataforma | SO, artefato e versões de runtime/driver relevantes à aceitação |
-| Capacidades | Símbolos exportados, implementação compilada, `can_implement` e constraints existentes |
-| Política | Variante aceita, experimental ou desativada; autorização explícita quando necessária |
+| Operator identity | Sol-Attn v2, CUTE FMHA, INT8 linear, RMSNorm |
+| Device | AOT target, family/SKU, actual selected device |
+| Precision | Input/output dtype, accumulator, quantization, scales |
+| Geometry | B, H, Tq, Tk, D; M/K/N in GEMMs |
+| Layout | Strides, storage offset, alignment, packed format, allowed aliasing |
+| Controls | `tau`, sinks, top-k, tail, coarse gate, `token_aug`, block lengths |
+| Platform | OS, artifact, and runtime/driver versions relevant to acceptance |
+| Capabilities | Exported symbols, compiled implementation, `can_implement`, and existing constraints |
+| Policy | Accepted, experimental, or disabled variant; explicit authorization when necessary |
 
-Nem todas as dimensões precisam de um novo objeto Python: reutilizar validações e estruturas existentes, adicionando apenas os elementos ausentes. As verificações de metadata devem ser baratas e não sincronizar a GPU para selecionar um caminho.
+Not every dimension requires a new Python object: reuse existing validation and structures, adding only missing elements. Metadata checks must be inexpensive and must not synchronize the GPU to select a path.
 
-O seletor de variante não deve incluir nome de modelo como requisito. O nome do modelo pertence à telemetria e aos testes de integração. Uma futura arquitetura DiT pode reutilizar a variante caso satisfaça o contrato validado.
+The variant selector must not include model name as a requirement. Model names belong to telemetry and integration tests. A future DiT architecture may reuse the variant if it satisfies the validated contract.
 
-### 8.4 Seleção, fallback e recuperação
+### 8.4 Selection, fallback, and recovery
 
-| Estado | Comportamento |
+| State | Behavior |
 |---|---|
-| Variante otimizada aceita e elegível | Executar a variante otimizada |
-| Variante experimental habilitada explicitamente e elegível | Executar candidata e registrar sua identidade |
-| Variante ausente, desativada ou incompatível | Usar a implementação de referência semanticamente equivalente, antes de qualquer launch da candidata |
-| Contrato não suportado por nenhuma variante equivalente | Retornar rejeição de capacidade ou erro apropriado; consumidor decide alternativa permitida |
-| Falha fatal durante/depois do lançamento | Propagar erro, registrar diagnóstico e encaminhar recuperação ao processo/aplicação |
+| Accepted and eligible optimized variant | Execute the optimized variant |
+| Explicitly enabled and eligible experimental variant | Execute the candidate and record its identity |
+| Missing, disabled, or incompatible variant | Use the semantically equivalent reference implementation before any candidate launch |
+| Contract unsupported by any equivalent variant | Return a capability rejection or appropriate error; the consumer decides the permitted alternative |
+| Fatal failure during/after launch | Propagate the error, record diagnostics, and delegate recovery to the process/application |
 
-Não tentar automaticamente o kernel legado depois de `DEVICE_LOST`, TDR ou falha fatal de contexto. Em execução assíncrona, o erro pode se manifestar somente em uma operação posterior; registrar o último contrato e variante executados ajuda no diagnóstico, mas não prova a origem isoladamente.
+Do not automatically attempt the legacy kernel after `DEVICE_LOST`, TDR, or a fatal context failure. In asynchronous execution, an error may surface only in a later operation; recording the last executed contract and variant helps diagnosis but does not establish the source in isolation.
 
-O fallback de variante não pode mudar algoritmo, controles ou precisão silenciosamente. Registrar razões nomeadas de rejeição e seleção (shape, layout, dtype, target, símbolo ausente, política desativada ou variante não aceita), utilizando os mecanismos de observabilidade disponíveis e evitando overhead de logging detalhado em produção.
+Variant fallback must not silently change algorithm, controls, or precision. Record named rejection and selection reasons (shape, layout, dtype, target, missing symbol, disabled policy, or unaccepted variant), using available observability mechanisms and avoiding detailed logging overhead in production.
 
-### 8.5 API e compatibilidade binária
+### 8.5 API and binary compatibility
 
-| Alteração | Tratamento |
+| Change | Treatment |
 |---|---|
-| Otimização interna com mesma semântica e assinatura | Variante selecionável e reversível |
-| Novo operador auxiliar | Adição de símbolo, sem remover símbolos anteriores |
-| Workspace/retorno/schema diferente | Novo operador interno versionado |
-| Mudança de API pública Kitchen | Somente mediante coordenação com Kitchen e provider |
-| Mudança de ABI nativa | Novo artefato e validação na matriz correspondente |
-| Novo target GPU | Build AOT e aceitação próprios |
+| Internal optimization with the same semantics and signature | Selectable, reversible variant |
+| New auxiliary operator | Add a symbol without removing previous symbols |
+| Different workspace/return/schema | New versioned internal operator |
+| Change to Kitchen public API | Only in coordination with Kitchen and provider |
+| Native ABI change | New artifact and validation in the corresponding matrix |
+| New GPU target | Separate AOT build and acceptance |
 
-Não usar o nome `bmg_v2` sem distinguir versão algorítmica de variante de execução. O nome de uma candidata deve explicitar operador e especialização, por exemplo `sol_attn_v2` com uma variante interna de prepare/route ou perfil G31. A nomenclatura final deve seguir os padrões encontrados no código upstream.
+Do not use the name `bmg_v2` without distinguishing algorithm version from execution variant. A candidate name should identify the operator and specialization, for example `sol_attn_v2` with an internal prepare/route variant or G31 profile. Final naming must follow conventions found in upstream code.
 
-O provider deve continuar negociando capabilities com base nos símbolos disponíveis. Uma wheel antiga pode anunciar menos capacidades e continuar funcional. A existência de um símbolo indica disponibilidade, mas não certifica desempenho nem segurança para qualquer shape.
+The provider must continue negotiating capabilities based on available symbols. An older wheel may advertise fewer capabilities and remain functional. The existence of a symbol indicates availability, but does not certify performance or safety for every shape.
 
-### 8.6 Mapa de possíveis pontos de intervenção
+### 8.6 Map of possible intervention points
 
-| Área / arquivo de referência | Alteração possível | Condição |
+| Area / reference file | Possible change | Condition |
 |---|---|---|
-| `policies/kernel-policy-v1.json` / `policy_codegen.py` | Reutilizar ou ampliar política estática e controles de build | Tuning ou variante comprovados |
-| `omni_xpu_kernel/cute/sol_attn_v2.py` | Seleção e validação de variante interna, sem duplicar validações | Candidato Sol-Attn necessário |
-| `omni_xpu_kernel/cute/__init__.py` | Preservar exportações, capability e compatibilidade | Novo símbolo/variante |
-| `cute/sol_attn_prepare.cpp` | Operação auxiliar fused de preparação/roteamento | Prepare/route dominante |
-| `cute/sol_attn_routes.hpp` | Reutilização de primitivas de roteamento | Dependências e semântica verificadas |
-| `cute/sol_attn_mainloop.hpp` | Tiling, GRF, prefetch, políticas de chunk | Mainloop dominante ou estabilidade |
-| `cute/sol_attn_torch.cpp` | Launcher, validação nativa e workspace | Variante ou auxiliar necessário |
-| `cute/cute_fmha_torch.cpp` | Baseline denso; alteração apenas se evidência específica | Gargalo de FMHA/layout denso |
-| Wrappers INT8/oneDNN/ESIMD | Elegibilidade, execução quantizada, epílogo e reorder | Fallback ou GEMM dominante |
-| `setup.py` / scripts AOT | Adaptação mínima de build e empacotamento | Novo translation unit ou requisito comprovado |
-| Provider `comfy-kitchen-xpu` | Ajuste de elegibilidade/adaptação | Problema localizado na fronteira do provider |
-| ComfyUI / AIMDO / adaptadores | Correção de prefetch, cache ou residência | Reprodução na camada responsável |
+| `policies/kernel-policy-v1.json` / `policy_codegen.py` | Reuse or extend static policy and build controls | Demonstrated tuning or variant |
+| `omni_xpu_kernel/cute/sol_attn_v2.py` | Internal variant selection and validation without duplicating checks | Sol-Attn candidate needed |
+| `omni_xpu_kernel/cute/__init__.py` | Preserve exports, capability, and compatibility | New symbol/variant |
+| `cute/sol_attn_prepare.cpp` | Fused auxiliary preparation/routing operation | Prepare/route dominant |
+| `cute/sol_attn_routes.hpp` | Reuse routing primitives | Verified dependencies and semantics |
+| `cute/sol_attn_mainloop.hpp` | Tiling, GRF, prefetch, chunk policies | Mainloop dominant or stability |
+| `cute/sol_attn_torch.cpp` | Launcher, native validation, and workspace | Variant or auxiliary operator needed |
+| `cute/cute_fmha_torch.cpp` | Dense baseline; change only with specific evidence | Dense FMHA/layout bottleneck |
+| INT8/oneDNN/ESIMD wrappers | Eligibility, quantized execution, epilogue, and reorder | Fallback or GEMM dominant |
+| `setup.py` / AOT scripts | Minimal build and packaging adaptation | New translation unit or demonstrated requirement |
+| `comfy-kitchen-xpu` provider | Eligibility/adaptation adjustment | Issue localized at provider boundary |
+| ComfyUI / AIMDO / adapters | Prefetch, cache, or residency fix | Reproduction in the responsible layer |
 
-Os caminhos são referências para navegação e investigação, não uma lista de arquivos que devem ser obrigatoriamente alterados. Confirmar a localização e os nomes na revisão fixada durante o inventário.
+These paths are navigation and investigation references, not a list of files that must be modified. Confirm locations and names in the pinned revision during inventory.
 
-## 9. Baseline e metodologia experimental
+## 9. Baseline and experimental methodology
 
-### 9.1 Inventário inicial: upstream e fork
+### 9.1 Initial inventory: upstream and fork
 
-Antes de desenvolver infraestrutura nova:
+Before developing new infrastructure:
 
-- Identificar o SHA do upstream, o SHA do fork e divergências locais por componente.
-- Identificar a origem da wheel b3 e as modificações aplicadas na distribuição local, inclusive alterações de AIMDO e runtime.
-- Auditar os testes de correção, dispatch, packaging, SKU, microbenchmarks e ferramentas de profiling existentes.
-- Mapear as flags de configuração, o manifesto de políticas, os parâmetros resolvidos em build e o mecanismo de alternância `OMNI_XPU_FORCE_SKU`, se disponível.
-- Identificar os contratos efetivamente exercitados por H3 e pelos workflows atualmente funcionais.
-- Preservar artefatos e ambiente originais para rollback; não sobrescrever a instalação funcional durante experimentação.
+- Identify the upstream SHA, fork SHA, and local divergences by component.
+- Identify the origin of wheel b3 and modifications applied to the local distribution, including AIMDO and runtime changes.
+- Audit existing correctness, dispatch, packaging, SKU tests, microbenchmarks, and profiling tools.
+- Map configuration flags, the policy manifest, build-time parameters, and the `OMNI_XPU_FORCE_SKU` override mechanism, if available.
+- Identify contracts actually exercised by H3 and currently functional workflows.
+- Preserve original artifacts and environment for rollback; do not overwrite the functional installation during experimentation.
 
-Exemplos de testes a localizar e reaproveitar: `test_packaging.py`, `test_torch_compile_api.py`, `test_cute_sol_attn_correctness.py`, `test_cute_sol_attn_api.py`, `test_cute_sol_disabled_tail_xpu.py`, `test_cute_sol_v_storage_dispatch_xpu.py` e `test_cute_vsa_coarse_dispatch_xpu.py`. A existência, cobertura e nomes devem ser confirmados na árvore real.
+Examples of tests to locate and reuse: `test_packaging.py`, `test_torch_compile_api.py`, `test_cute_sol_attn_correctness.py`, `test_cute_sol_attn_api.py`, `test_cute_sol_disabled_tail_xpu.py`, `test_cute_sol_v_storage_dispatch_xpu.py`, and `test_cute_vsa_coarse_dispatch_xpu.py`. Confirm their existence, coverage, and names in the actual tree.
 
-`OMNI_XPU_FORCE_SKU` pode ser útil para exercitar a seleção e alguns caminhos de execução; não substitui testes no silício correspondente e não autoriza carregar um binário AOT incompatível.
+`OMNI_XPU_FORCE_SKU` may be useful for exercising selection and some execution paths; it does not replace tests on the corresponding silicon or authorize loading an incompatible AOT binary.
 
-### 9.2 Manifesto reproduzível de baseline
+### 9.2 Reproducible baseline manifest
 
-| Grupo | Dados mínimos |
+| Group | Minimum data |
 |---|---|
-| Fonte | SHAs de `llm-scaler`, fork, `sycl-tla` e alterações locais |
-| Binários | Nome/versão/hash da wheel, Python/ABI, Torch XPU, target, símbolos e DLLs/bibliotecas |
-| Toolchain | oneAPI, `icpx`, IGC/`ocloc`, opções AOT, oneDNN, runtime SYCL/UR/Level Zero |
-| Integração | ComfyUI, Comfy Kitchen, providers Kitchen/AIMDO e extensão OmniXPU |
-| Dispositivo | GPU/SKU, driver, SO, VRAM utilizável, configuração ECC/ReBAR quando aplicável |
-| Execução | Modelo/checkpoint e hash, quantização, workflow e hash, resolução, frames, seed, sampler, steps, controles de atenção |
-| Política | Flags, tuning, modos de memória, reserva de VRAM, offload e caches |
-| Resultados | Latência, memória, estabilidade, saída de referência e logs de despacho |
+| Source | SHAs for `llm-scaler`, fork, `sycl-tla`, and local changes |
+| Binaries | Wheel name/version/hash, Python/ABI, Torch XPU, target, symbols, and DLLs/libraries |
+| Toolchain | oneAPI, `icpx`, IGC/`ocloc`, AOT options, oneDNN, SYCL/UR/Level Zero runtime |
+| Integration | ComfyUI, Comfy Kitchen, Kitchen/AIMDO providers, and OmniXPU extension |
+| Device | GPU/SKU, driver, OS, usable VRAM, ECC/ReBAR configuration where applicable |
+| Execution | Model/checkpoint and hash, quantization, workflow and hash, resolution, frames, seed, sampler, steps, attention controls |
+| Policy | Flags, tuning, memory modes, VRAM reservation, offload, and caches |
+| Results | Latency, memory, stability, reference output, and dispatch logs |
 
-Ordem de comparação:
+Comparison order:
 
-1. Executar a distribuição b3 funcional como referência, preservando seus artefatos.
-2. Compilar o b4 em revisão fixada, com Torch 2.13 e a mesma toolchain/driver sempre que compatível.
-3. Verificar importação, ABI, símbolos, smoke test BF16 e correctness antes do workflow longo.
-4. Repetir o workflow real com configurações equivalentes e comparar a referência b3 com b4.
-5. Adotar b4 como baseline de evolução somente após aceitação ou registrar explicitamente qualquer regressão/impedimento.
+1. Run the functional b3 distribution as a reference, preserving its artifacts.
+2. Compile b4 at a pinned revision, with Torch 2.13 and the same toolchain/driver whenever compatible.
+3. Verify imports, ABI, symbols, BF16 smoke test, and correctness before the long workflow.
+4. Repeat the actual workflow with equivalent configurations and compare the b3 reference with b4.
+5. Adopt b4 as the evolution baseline only after acceptance, or explicitly record any regression/blocker.
 
-Se o provider exigir atualização para consumir b4, registrar a dependência e realizar testes separados ou comparações intermediárias quando possível; não atribuir automaticamente toda diferença ao kernel. Mudança de driver, Torch ou compilador deve constituir um experimento separado sempre que viável.
+If the provider requires an update to consume b4, record the dependency and perform separate tests or intermediate comparisons when possible; do not automatically attribute every difference to the kernel. A driver, Torch, or compiler change should constitute a separate experiment whenever feasible.
 
-### 9.3 Profiling end-to-end ROI-gated
+### 9.3 ROI-gated end-to-end profiling
 
-O primeiro diagnóstico detalhado deve capturar uma iteração real de denoising do workload de 243 frames, após warmup quando aplicável. Medir também o tempo de execução sem profiler para estimar overhead da coleta. Uma iteração detalhada é o ponto de partida; utilizar repetições e ROIs adicionais se houver variabilidade, comportamento dependente do segmento ou efeitos de memória acumulados.
+The first detailed diagnosis should capture an actual denoising iteration of the 243-frame workload, after warmup where applicable. Also measure execution time without a profiler to estimate collection overhead. One detailed iteration is the starting point; use repetitions and additional ROIs if variability, segment-dependent behavior, or accumulated memory effects occur.
 
-A instrumentação deve ser seletiva, sem inserir `torch.xpu.synchronize()` entre todos os operadores. Sincronizações externas controladas podem ser usadas para delimitar o benchmark; eventos XPU e timelines devem medir execução assíncrona sem alterar desnecessariamente a fila.
+Instrumentation must be selective, without inserting `torch.xpu.synchronize()` between all operators. Controlled external synchronizations may be used to delimit the benchmark; XPU events and timelines must measure asynchronous execution without unnecessarily altering the queue.
 
-| Nível | Ferramenta | Evidência esperada |
+| Level | Tool | Expected evidence |
 |---|---|---|
-| Framework | `torch.profiler`, eventos XPU, diagnósticos Kitchen/OmniXPU | Chamadas de operador, shapes, dispatch, CPU overhead e transferências |
-| Runtime | [Intel PTI `unitrace`](https://github.com/intel/pti-gpu/blob/master/tools/unitrace/README.md), timeline Level Zero/SYCL/oneDNN | Duração de kernels, submits, gaps, dependências e correlação host/device |
-| Hardware | Intel VTune GPU Offload/Hotspots em versão compatível com BMG (preferir 2026+) | Ocupação, utilização matricial, stalls, largura de banda e pressão de recursos quando disponíveis |
-| Compilação | Relatórios ISA/IGC/ocloc, conforme suporte da toolchain | GRF, spill, instruções e diferenças entre artefatos |
+| Framework | `torch.profiler`, XPU events, Kitchen/OmniXPU diagnostics | Operator calls, shapes, dispatch, CPU overhead, and transfers |
+| Runtime | [Intel PTI `unitrace`](https://github.com/intel/pti-gpu/blob/master/tools/unitrace/README.md), Level Zero/SYCL/oneDNN timeline | Kernel duration, submissions, gaps, dependencies, and host/device correlation |
+| Hardware | Intel VTune GPU Offload/Hotspots in a BMG-compatible version (prefer 2026+) | Occupancy, matrix utilization, stalls, bandwidth, and resource pressure when available |
+| Compilation | ISA/IGC/ocloc reports, subject to toolchain support | GRF, spill, instructions, and differences between artifacts |
 
-Executar as coletas separadamente se a combinação de ferramentas provocar overhead elevado ou incompatibilidade. O [PTI #81](https://github.com/intel/pti-gpu/issues/81) registra hang no Windows/BMG associado a opções de logging; evitar combinar `--chrome-kernel-logging` e `--chrome-device-logging` em versões afetadas. Verificar também o [PTI #77](https://github.com/intel/pti-gpu/issues/77) e a compatibilidade da versão escolhida. A disponibilidade de contadores de hardware pode depender de driver, permissões e versão do VTune; registrar métricas não disponíveis, em vez de estimá-las como medidas.
+Run collections separately if combining tools causes high overhead or incompatibility. [PTI #81](https://github.com/intel/pti-gpu/issues/81) reports a Windows/BMG hang associated with logging options; avoid combining `--chrome-kernel-logging` and `--chrome-device-logging` in affected versions. Also check [PTI #77](https://github.com/intel/pti-gpu/issues/77) and compatibility of the chosen version. Hardware counter availability may depend on the driver, permissions, and VTune version; record unavailable metrics rather than reporting estimates as measurements.
 
-**Procedimento operacional de coleta:**
+**Operational collection procedure:**
 
-| Etapa | Configuração de referência | Verificação |
+| Stage | Reference configuration | Verification |
 |---|---|---|
-| Framework | ROI de denoising com `torch.profiler` CPU/XPU, metadados seletivos e `torch.xpu.Event` para medição delimitada | Exportar trace; identificar fallback, graph breaks e correlação de operadores com kernels; evitar captura de shapes/tensores quando distorcer memória |
-| Runtime | `unitrace`: consultar suporte a `--start-paused`, `--device-timing`, `--chrome-kernel-logging`, `--chrome-sycl-logging` e `--chrome-dnn-logging` na versão instalada | Ativar somente flags necessárias e compatíveis; usar uma coleta independente; registrar versão e overhead; preservar restrição Windows/BMG de logging |
-| Hardware | VTune 2026+ como ponto inicial, usando [GPU Offload](https://www.intel.com/content/www/us/en/docs/vtune-profiler/user-guide/2026-0/gpu-offload-analysis.html) e GPU Compute/Media Hotspots conforme suporte | Confirmar BMG, driver, permissões e disponibilidade de métricas; no Linux verificar runtime de métricas aplicável; não presumir que todos os contadores estejam acessíveis |
-| Compilador | Relatórios do build `icpx`/`ocloc`/IGC; opcionalmente build diagnóstico com informações de linha para correlação VTune | Associar ISA e spill ao binário exato; se flags diagnósticas modificarem geração de código, não confundir esse build com o de desempenho |
+| Framework | Denoising ROI with CPU/XPU `torch.profiler`, selective metadata, and `torch.xpu.Event` for bounded measurement | Export trace; identify fallbacks, graph breaks, and operator-to-kernel correlation; avoid capturing shapes/tensors when this distorts memory usage |
+| Runtime | `unitrace`: check support for `--start-paused`, `--device-timing`, `--chrome-kernel-logging`, `--chrome-sycl-logging`, and `--chrome-dnn-logging` in the installed version | Enable only necessary and compatible flags; use an independent collection; record version and overhead; preserve the Windows/BMG logging restriction |
+| Hardware | VTune 2026+ as a starting point, using [GPU Offload](https://www.intel.com/content/www/us/en/docs/vtune-profiler/user-guide/2026-0/gpu-offload-analysis.html) and GPU Compute/Media Hotspots as supported | Confirm BMG, driver, permissions, and metric availability; on Linux, check the applicable metrics runtime; do not assume all counters are accessible |
+| Compiler | `icpx`/`ocloc`/IGC build reports; optionally a diagnostic build with line information for VTune correlation | Associate ISA and spill with the exact binary; if diagnostic flags change code generation, do not confuse this build with the performance build |
 
-A versão 2026+ de VTune é a referência recomendada, não uma prova de que toda instalação anterior falhe. Consultar as [notas de versão e requisitos](https://www.intel.com/content/www/us/en/developer/articles/release-notes/vtune-profiler/current.html) e realizar teste de coleta curto antes da campanha. Se uma ferramenta estiver indisponível, manter os dados das demais e explicitar as métricas ausentes; não impedir a primeira investigação por falta de um contador específico.
+VTune 2026+ is the recommended reference, not proof that every earlier installation fails. Consult the [release notes and requirements](https://www.intel.com/content/www/us/en/developer/articles/release-notes/vtune-profiler/current.html) and perform a short collection test before the campaign. If a tool is unavailable, retain data from the others and explicitly identify missing metrics; do not block the initial investigation because a specific counter is unavailable.
 
-### 9.4 Decomposição do tempo da iteração
+### 9.4 Iteration time breakdown
 
-| Bucket | Métricas e questões |
+| Bucket | Metrics and questions |
 |---|---|
-| Atenção densa | Tempo, chamadas, backend e duração por launch |
-| Sol prepare/route | Carriers, centroid scores, pooled routes, buffers, bytes e dispatch |
-| Sol token augmentation | Agrupamento, histogramas, top-k/corte, sort/merge e fases selecionadas |
-| Sol mainloop | Tempo, utilização, tiles, ocupação, duração máxima e densidade real |
-| Layout/produtor QKV | Projeção, transpose, contiguous, repack, clone e quantização |
-| GEMMs BF16/FP16 | Shape M/K/N, backend, eficiência e frequência |
-| GEMMs INT8/FP8/W4A | Quantização, reorder, computação, epílogo e fallbacks |
-| Norm/modulação/RoPE | Fusões, chamadas, intensidade de memória e custo |
-| Allocator/residência | Alocado, reservado, temporários, alocações grandes, evictions e host shared memory |
-| H2D/D2H/offload | Bytes, latência, pinned memory e sobreposição |
-| Fila/host/sync | Lacunas GPU, Python, submits, espera por dependência e barriers |
-| Driver | Erros UR, resets, TDR, hangs e perda de contexto |
-| VAE/text encoder | Medir em fases separadas quando relevantes ao tempo total de geração |
+| Dense attention | Time, calls, backend, and duration per launch |
+| Sol prepare/route | Carriers, centroid scores, pooled routes, buffers, bytes, and dispatch |
+| Sol token augmentation | Grouping, histograms, top-k/cutoff, sort/merge, and selected phases |
+| Sol mainloop | Time, utilization, tiles, occupancy, maximum duration, and actual density |
+| Layout/QKV producer | Projection, transpose, contiguous, repack, clone, and quantization |
+| BF16/FP16 GEMMs | M/K/N shape, backend, efficiency, and frequency |
+| INT8/FP8/W4A GEMMs | Quantization, reorder, computation, epilogue, and fallbacks |
+| Norm/modulation/RoPE | Fusions, calls, memory intensity, and cost |
+| Allocator/residency | Allocated and reserved memory, temporaries, large allocations, evictions, and host shared memory |
+| H2D/D2H/offload | Bytes, latency, pinned memory, and overlap |
+| Queue/host/sync | GPU gaps, Python, submissions, dependency waits, and barriers |
+| Driver | UR errors, resets, TDR, hangs, and context loss |
+| VAE/text encoder | Measure in separate phases when relevant to total generation time |
 
-Tempos inclusivos de operadores, tempos de kernels e atividades concorrentes não podem ser somados indiscriminadamente. Reconstruir o caminho crítico e a sobreposição com a timeline. Distinguir latência de denoising, latência completa do workflow, throughput e pico de VRAM.
+Inclusive operator times, kernel times, and concurrent activities must not be added indiscriminately. Reconstruct the critical path and overlap from the timeline. Distinguish denoising latency, full workflow latency, throughput, and peak VRAM.
 
-### 9.5 Captura dos contratos reais
+### 9.5 Capture of actual contracts
 
-Durante o diagnóstico, registrar os metadados necessários para reproduzir os operadores relevantes:
+During diagnosis, record the metadata necessary to reproduce the relevant operators:
 
-- shape, dtype, strides, storage offset, alinhamento e estrutura de views;
-- parâmetros de precisão, scales, bias, formatos de quantização e metadados de grupo;
-- parâmetros de atenção esparsa e densidade de blocos roteados;
-- operador, variante, backend, frequência e camada do modelo;
-- identidade de baseline, dispositivo e política de execução.
+- shape, dtype, strides, storage offset, alignment, and view structure;
+- precision parameters, scales, bias, quantization formats, and group metadata;
+- sparse attention parameters and routed block density;
+- operator, variant, backend, frequency, and model layer;
+- baseline identity, device, and execution policy.
 
-A primeira captura deve priorizar metadata de baixo overhead. A captura completa de tensores pode exigir memória, espaço em disco e sincronização adicionais; realizá-la em execução diagnóstica separada ou em poucos operadores representativos. Não capturar todos os QKV de todas as camadas por padrão.
+The initial capture should prioritize low-overhead metadata. Full tensor capture may require additional memory, disk space, and synchronization; perform it in a separate diagnostic run or for a few representative operators. Do not capture every QKV tensor from every layer by default.
 
-Shapes sintéticos podem ser úteis para testes de escala e edge cases, mas não reproduzem necessariamente a distribuição de ativações, sparsity, strides ou dependências de entradas reais. Replays de Sol-Attn precisam preservar, quando relevante, os próprios dados ou uma representação fiel à distribuição e às características de roteamento observadas.
+Synthetic shapes can be useful for scale tests and edge cases, but do not necessarily reproduce the activation distribution, sparsity, strides, or dependencies of actual inputs. Sol-Attn replays must preserve, when relevant, the data itself or a representation faithful to the observed distribution and routing characteristics.
 
-## 10. Kernel Workbench incremental
+## 10. Incremental Kernel Workbench
 
-### 10.1 Finalidade e restrição de escopo
+### 10.1 Purpose and scope restriction
 
-O Workbench é uma capacidade de experimentação, não um novo produto, executor ou substituto do ComfyUI. Sua primeira versão deve surgir **depois do diagnóstico end-to-end**, focada nos operadores do bucket predominante. Reutilizar testes e benchmarks existentes antes de criar novos runners, formatos de registro ou abstrações.
+The Workbench is an experimentation capability, not a new product, executor, or replacement for ComfyUI. Its first version must emerge **after end-to-end diagnosis**, focusing on operators in the predominant bucket. Reuse existing tests and benchmarks before creating new runners, record formats, or abstractions.
 
 ```mermaid
 flowchart TD
-    A[ComfyUI: workload real e profiling] --> B[Contratos e inputs representativos]
-    B --> C[Workbench v0: replay focado]
-    C --> D[Baseline não modificado]
-    C --> E[Candidato: tuning ou variante]
-    D --> F[Latência, memória e correção]
+    A[ComfyUI: actual workload and profiling] --> B[Representative contracts and inputs]
+    B --> C[Workbench v0: focused replay]
+    C --> D[Unmodified baseline]
+    C --> E[Candidate: tuning or variant]
+    D --> F[Latency, memory and correctness]
     E --> F
-    F --> G{Ganho isolado validado?}
-    G -->|Não| H[Rejeitar ou revisar candidato]
-    G -->|Sim| I[Reintegrar no ComfyUI]
-    I --> J{Ganho real e aceitação?}
-    J -->|Não| H
-    J -->|Sim| K[Registrar política aceita / expandir cobertura]
+    F --> G{Isolated gain validated?}
+    G -->|No| H[Reject or revise candidate]
+    G -->|Yes| I[Reintegrate into ComfyUI]
+    I --> J{Actual gain and acceptance?}
+    J -->|No| H
+    J -->|Yes| K[Record accepted policy / expand coverage]
 ```
 
 ### 10.2 Workbench v0
 
-| Componente mínimo | Responsabilidade |
+| Minimum component | Responsibility |
 |---|---|
-| Fixture de replay | Reproduzir os inputs, metadata e controles do operador selecionado |
-| Runner de baseline | Executar a implementação b4 de referência com configuração fixada |
-| Runner de candidato | Executar parâmetros alternativos ou variante interna isolada |
-| Comparação A/B | Medir latência, distribuição, throughput e memória com condições equivalentes |
-| Validação numérica | Comparar com oracle apropriado e verificar invariantes do contrato |
-| Registro de experimento | Vincular resultado a input, artefato, configuração, dispositivo e versões |
+| Replay fixture | Reproduce inputs, metadata, and controls of the selected operator |
+| Baseline runner | Execute the b4 reference implementation with pinned configuration |
+| Candidate runner | Execute alternative parameters or an isolated internal variant |
+| A/B comparison | Measure latency, distribution, throughput, and memory under equivalent conditions |
+| Numerical validation | Compare against an appropriate oracle and verify contract invariants |
+| Experiment record | Associate the result with input, artifact, configuration, device, and versions |
 
-O v0 pode ser uma extensão simples dos scripts/testes upstream. Não exige portal, banco de dados, serviço, orquestrador, automação multi-modelo ou framework genérico de tuning. Sua expansão deve ser guiada pelo primeiro ganho demonstrado.
+The v0 can be a simple extension of upstream scripts/tests. It does not require a portal, database, service, orchestrator, multi-model automation, or generic tuning framework. Its expansion should be guided by the first demonstrated gain.
 
-### 10.3 Metodologia do replay
+### 10.3 Replay methodology
 
-- Fazer warmup e separar tempo de inicialização/compilação do tempo estacionário.
-- Executar repetições suficientes para avaliar variabilidade; registrar mediana, percentis, dispersão e quantidade de amostras.
-- Medir latência com eventos XPU ou sincronização controlada nos limites do benchmark; registrar wall-clock separadamente.
-- Comparar os mesmos inputs e controles; alternar baseline/candidato ou controlar efeitos de aquecimento, cache, frequência e carga externa.
-- Isolar a variável modificada, incluindo política de memória, driver e toolchain.
-- Incluir casos de alta pressão de memória quando representativos; registrar a diferença entre replay isolado e carga real.
-- Armazenar saída ou métricas de erro, status, logs e duração de build. Não promover candidato apenas porque o melhor resultado isolado é favorável.
+- Perform warmup and separate initialization/compilation time from steady-state time.
+- Execute sufficient repetitions to assess variability; record median, percentiles, dispersion, and sample count.
+- Measure latency using XPU events or controlled synchronization at benchmark boundaries; record wall-clock time separately.
+- Compare identical inputs and controls; alternate baseline/candidate or control warmup, cache, frequency, and external load effects.
+- Isolate the modified variable, including memory policy, driver, and toolchain.
+- Include high-memory-pressure cases when representative; record differences between isolated replay and actual workload.
+- Store output or error metrics, status, logs, and build duration. Do not promote a candidate merely because its best isolated result is favorable.
 
-### 10.4 Comparação de atenção em XPU e CUDA
+### 10.4 Attention comparison on XPU and CUDA
 
-Se atenção for o gargalo, utilizar o mesmo contrato nas comparações aplicáveis, incluindo shapes reais e uma curva sintética em 8k, 16k, 32k e 64k tokens, conforme memória e suporte.
+If attention is the bottleneck, use the same contract in applicable comparisons, including actual shapes and a synthetic curve at 8k, 16k, 32k, and 64k tokens, subject to memory and support.
 
-| Variante | O que investiga |
+| Variant | What it investigates |
 |---|---|
-| PyTorch SDPA XPU | Desempenho denso do framework |
-| CUTE FMHA XPU | Desempenho denso na infraestrutura CUTE |
-| Sol-Attn XPU com `token_aug=0` | Caminho esparso sem custo de augmentation |
-| Sol-Attn XPU com controles reais | Caminho de produção completo |
-| Sol-Attn XPU candidato | Impacto da variante de execução |
-| CUDA SDPA e Sol-Attn, se disponíveis | Referência relativa em outro backend, respeitando algoritmo e memória |
+| PyTorch SDPA XPU | Framework dense performance |
+| CUTE FMHA XPU | Dense performance on CUTE infrastructure |
+| Sol-Attn XPU with `token_aug=0` | Sparse path without augmentation cost |
+| Sol-Attn XPU with actual controls | Full production path |
+| Candidate Sol-Attn XPU | Impact of the execution variant |
+| CUDA SDPA and Sol-Attn, if available | Relative reference on another backend, respecting algorithm and memory |
 
-Utilizar razões relativas dentro de cada dispositivo:
+Use relative ratios within each device:
 
 $$
 R_{XPU}(T)=\frac{t_{Sol,XPU}(T)}{t_{dense,XPU}(T)},\qquad R_{CUDA}(T)=\frac{t_{Sol,CUDA}(T)}{t_{dense,CUDA}(T)}
 $$
 
-Essas razões ajudam a analisar a eficiência relativa do caminho esparso, sem confundir inteiramente a diferença de potência bruta entre B70 e RTX 4070. Não eliminam diferenças de backend, versão, precisão, layout e capacidade de memória. Registrar os respectivos baselines densos e controles. Comparações impossíveis por memória ou suporte devem ficar marcadas como não executadas.
+These ratios help analyze the relative efficiency of the sparse path without entirely conflating differences in raw computing power between B70 and RTX 4070. They do not eliminate differences in backend, version, precision, layout, and memory capacity. Record the respective dense baselines and controls. Comparisons that are infeasible due to memory or support must be marked as not executed.
 
-A referência eager de Sol-Attn pode formar scores `B × H × T × T` em FP32, exigindo memória impraticável em sequências longas. Usá-la apenas para correctness em tamanhos pequenos. Em shapes reais, comparar com implementação de referência validada e testes de invariantes, não com uma execução eager artificialmente inviável.
+The Sol-Attn eager reference may form FP32 scores of shape `B × H × T × T`, requiring impractical amounts of memory for long sequences. Use it only for correctness at small sizes. For actual shapes, compare against a validated reference implementation and invariant tests, not an artificially infeasible eager execution.
 
-### 10.5 Busca de tuning com custo AOT controlado
+### 10.5 Tuning search with controlled AOT cost
 
-1. Identificar o recurso limitante por profiling: memória, computação, ocupação, register spill, desbalanceamento ou duração de launch.
-2. Escolher um subconjunto pequeno de controles existentes diretamente relacionados ao recurso.
-3. Fixar o restante da configuração e avaliar poucas combinações representativas.
-4. Reutilizar artefatos e resultados por identidade de build (SHA, toolchain, target e parâmetros), sem misturar binários incompatíveis.
-5. Avançar para uma segunda rodada apenas quando a primeira delimitar uma região promissora.
-6. Introduzir novo C++/SYCL somente se o tuning disponível for insuficiente ou não cobrir a causa identificada.
+1. Identify the limiting resource through profiling: memory, computation, occupancy, register spill, load imbalance, or launch duration.
+2. Select a small subset of existing controls directly related to that resource.
+3. Fix the remaining configuration and evaluate a few representative combinations.
+4. Reuse artifacts and results by build identity (SHA, toolchain, target, and parameters), without mixing incompatible binaries.
+5. Proceed to a second round only when the first identifies a promising region.
+6. Introduce new C++/SYCL only if available tuning is insufficient or does not address the identified cause.
 
-O tempo e custo de build AOT são métricas do processo experimental. Uma busca extensa de 23 controles simultâneos não constitui estratégia eficiente.
+AOT build time and cost are experimental process metrics. An extensive search across 23 simultaneous controls is not an efficient strategy.
 
-### 10.6 Expansão após o primeiro ciclo validado
+### 10.6 Expansion after the first validated cycle
 
-Após demonstrar um ganho que se reflita no ComfyUI, ampliar gradualmente o catálogo de contratos para Wan, LTX, Qwen-Image e outros modelos, adicionar regressões automatizadas e reutilizar a bancada para futuras revisões upstream. A generalização deve decorrer dos contratos, não de uma lista rígida de modelos.
+After demonstrating a gain that translates to ComfyUI, gradually expand the contract catalog to Wan, LTX, Qwen-Image, and other models, add automated regression tests, and reuse the workbench for future upstream revisions. Generalization must follow contracts, not a rigid model list.
 
-O Workbench continuará sendo um instrumento de triagem. Pressão real de VRAM, AIMDO, WDDM, streaming, overhead de Python, dependências de fila e estabilidade sob carga sustentada exigem aceitação end-to-end independente.
+The Workbench will remain a screening instrument. Actual VRAM pressure, AIMDO, WDDM, streaming, Python overhead, queue dependencies, and sustained-load stability require independent end-to-end acceptance.
 
-## 11. Critérios de decisão e escolha da intervenção
+## 11. Decision criteria and intervention selection
 
-| Evidência dominante | Próximo experimento | Não fazer inicialmente |
+| Dominant evidence | Next experiment | Do not do initially |
 |---|---|---|
-| Sol prepare/route e materializações | Ajustar políticas existentes; avaliar fusão `centroid_scores` + `pooled_routes` | Reescrever o mainloop |
-| Sol mainloop | Tiling, GRF, loads, prefetch e políticas G31 | Fixar 256 GRF universalmente |
-| Duração extrema de launch ou buffers de rota | Query/routing chunking com índices globais e limites medidos | Assumir que chunking elimina todo TDR |
-| Layout/repack | Eliminar cópias residuais e ampliar strides válidos | Reimplementar caminhos zero-copy existentes |
-| GEMM quantizado ou float fallback | Investigar dispatch, N-D, reorder e epílogo | Alterar Sol-Attn por suposição |
-| Allocator/fragmentação | Medir alocações, testar scratch/workspace sob pressão | Criar pool persistente obrigatório |
-| H2D/D2H ou offload | Investigar residência, pinned memory e sobreposição | Aplicar política Linux automaticamente ao Windows |
-| Gaps, sync ou CPU overhead | Identificar dependências e custo de launch | Adicionar sincronização global preventiva |
-| Bug de aplicação/driver | Reprodução mínima e correção no componente responsável | Incorporar workaround em kernel genérico |
-| VAE | Perfilar operadores D64 e demais caminhos específicos | Generalizar diagnóstico de DiT para VAE |
+| Sol prepare/route and materializations | Adjust existing policies; evaluate fusion of `centroid_scores` + `pooled_routes` | Rewrite the mainloop |
+| Sol mainloop | Tiling, GRF, loads, prefetch, and G31 policies | Hard-code 256 GRF universally |
+| Extreme launch duration or route buffers | Query/routing chunking with global indices and measured limits | Assume chunking eliminates all TDR |
+| Layout/repack | Eliminate remaining copies and extend valid strides | Reimplement existing zero-copy paths |
+| Quantized GEMM or float fallback | Investigate dispatch, N-D, reorder, and epilogue | Modify Sol-Attn based on assumptions |
+| Allocator/fragmentation | Measure allocations, test scratch/workspace under pressure | Create a mandatory persistent pool |
+| H2D/D2H or offload | Investigate residency, pinned memory, and overlap | Automatically apply Linux policy to Windows |
+| Gaps, sync, or CPU overhead | Identify dependencies and launch cost | Add preventive global synchronization |
+| Application/driver bug | Minimal reproduction and fix in the responsible component | Incorporate a workaround into a generic kernel |
+| VAE | Profile D64 operators and other specific paths | Generalize DiT diagnosis to VAE |
 
-Se atenção não representar uma parcela material do caminho crítico e não apresentar problema de estabilidade ou correção, não priorizar alterações nela. Se a revisão b4 já resolver o problema, preservar o ganho upstream e direcionar a próxima investigação ao novo gargalo.
+If attention does not represent a material portion of the critical path and has no stability or correctness issue, do not prioritize changes to it. If revision b4 already resolves the problem, preserve the upstream gain and direct the next investigation toward the new bottleneck.
 
-### 11.1 Potencial de ganho: lei de Amdahl
+### 11.1 Potential gains: Amdahl's law
 
-Para uma fração `p` do tempo total efetivamente acelerável e um speedup local `s`, mantendo as demais atividades inalteradas:
+For a fraction `p` of the total time that can actually be accelerated and a local speedup `s`, keeping other activities unchanged:
 
 $$
-T_{novo}=T_{base}\left[(1-p)+\frac{p}{s}\right]
+T_{new}=T_{base}\left[(1-p)+\frac{p}{s}\right]
 $$
 
-Com baseline ilustrativo de 101,8 s/it:
+With an illustrative baseline of 101.8 s/it:
 
-| Fração acelerada | Speedup local | Tempo teórico (s/it) | Redução teórica |
+| Accelerated fraction | Local speedup | Theoretical time (s/it) | Theoretical reduction |
 |---:|---:|---:|---:|
-| 20% | 2× | 91,6 | 10% |
-| 50% | 2× | 76,4 | 25% |
-| 70% | 2× | 66,2 | 35% |
-| 70% | 3× | 54,3 | 46,7% |
+| 20% | 2× | 91.6 | 10% |
+| 50% | 2× | 76.4 | 25% |
+| 70% | 2× | 66.2 | 35% |
+| 70% | 3× | 54.3 | 46.7% |
 
-São cenários de sensibilidade, não previsões do H3. O modelo pressupõe fração do caminho crítico e ausência de mudanças nos demais custos; sobreposição, memória, dependências e variação de algoritmo podem alterar o resultado. Utilizar a fração medida, não somas de tempos inclusivos.
+These are sensitivity scenarios, not H3 predictions. The model assumes a fraction of the critical path and unchanged remaining costs; overlap, memory, dependencies, and algorithm changes may alter the result. Use the measured fraction, not sums of inclusive times.
 
-## 12. Validação, testes e retrocompatibilidade
+## 12. Validation, testing, and backward compatibility
 
-### 12.1 Matriz de contratos
+### 12.1 Contract matrix
 
-| Eixo | Cobertura proposta |
+| Axis | Proposed coverage |
 |---|---|
-| GPU | B70/G31 inicialmente; demais BMG com hardware disponível; DG2 e PTL-H conforme suporte da revisão e acesso a hardware |
-| SO | Windows e Linux, aceitos separadamente |
-| Torch | 2.13 baseline; outras versões reconhecidas conforme matriz de build e testes; 2.15+ em trilha futura |
-| Dtype | BF16 no contrato público Sol; FP16/BF16 em atenção densa e demais tipos conforme operador |
-| Head dimension | D128 Sol/dense; D64 H3 VAE; D72/D120 e outras especializações em suites próprias |
-| Sequência | Pequena; 63/64/65 e bordas equivalentes ao tile real; não múltiplos; 8k/16k/32k/64k quando viáveis |
-| Batch/heads | B1, B>1 quando suportado, H56 e heads genéricos |
-| Layout | Contíguo, BTHD, BHLD, packed, strides permitidos e casos inválidos |
-| Sol controls | `token_aug=0` e valores aceitos, `tau`, sinks, top-k, tail on/off, block lengths e coarse gate |
-| Quantização | INT8, ConvRot, FP8, W4A4/W4A8, GGUF/SVDQ conforme disponibilidade |
-| Toolchain | SHA SYCL-TLA, oneAPI/IGC e opções AOT pinadas |
-| Integração | Eager, `torch.compile` e SymInts quando suportados, provider Kitchen e workflow real |
-| Concorrência/memória | Streams concorrentes, chamadas sobrepostas, reutilização de workspace, pressão de VRAM e liberação de recursos |
+| GPU | B70/G31 initially; other BMG with available hardware; DG2 and PTL-H according to revision support and hardware access |
+| OS | Windows and Linux, accepted separately |
+| Torch | 2.13 baseline; other recognized versions according to build and test matrix; 2.15+ on a future track |
+| Dtype | BF16 in the public Sol contract; FP16/BF16 in dense attention and other types according to the operator |
+| Head dimension | D128 Sol/dense; D64 H3 VAE; D72/D120 and other specializations in their own suites |
+| Sequence | Small; 63/64/65 and equivalent boundaries for the actual tile; nonmultiples; 8k/16k/32k/64k when feasible |
+| Batch/heads | B1, B>1 where supported, H56 and generic heads |
+| Layout | Contiguous, BTHD, BHLD, packed, permitted strides, and invalid cases |
+| Sol controls | `token_aug=0` and accepted values, `tau`, sinks, top-k, tail on/off, block lengths, and coarse gate |
+| Quantization | INT8, ConvRot, FP8, W4A4/W4A8, GGUF/SVDQ as available |
+| Toolchain | Pinned SYCL-TLA SHA, oneAPI/IGC, and AOT options |
+| Integration | Eager, `torch.compile` and SymInts when supported, Kitchen provider, and actual workflow |
+| Concurrency/memory | Concurrent streams, overlapping calls, workspace reuse, VRAM pressure, and resource release |
 
-Não expandir a compatibilidade declarada de um operador apenas porque um caso interno funciona. Incluir testes negativos de contrato e preservação dos caminhos antigos. Plataformas não testadas devem permanecer sem promoção automática ou com status de validação pendente.
+Do not expand an operator's declared compatibility merely because an internal case works. Include negative contract tests and preservation of old paths. Untested platforms must remain without automatic promotion or with validation pending.
 
-### 12.2 Workflows de aceitação multi-modelo
+### 12.2 Multi-model acceptance workflows
 
-A matriz abaixo é um catálogo de contratos candidatos a regressão, não uma certificação de modelos ou checkpoints. Geometria exata, dtype efetivo, controles, backend e disponibilidade dos operadores devem ser extraídos da configuração e do trace de cada workflow. A [documentação Omni](https://github.com/intel/llm-scaler/blob/main/omni/README.md) e o [README do kernel](https://github.com/intel/llm-scaler/blob/main/omni/omni_xpu_kernel/README.md) fornecem pontos de partida para inventário.
+The matrix below is a catalog of candidate regression contracts, not a certification of models or checkpoints. Exact geometry, effective dtype, controls, backend, and operator availability must be extracted from each workflow's configuration and trace. The [Omni documentation](https://github.com/intel/llm-scaler/blob/main/omni/README.md) and [kernel README](https://github.com/intel/llm-scaler/blob/main/omni/omni_xpu_kernel/README.md) provide inventory starting points.
 
-| Família | Geometria / rota a verificar | Precisão / formato a verificar | Sensibilidade de compatibilidade |
+| Family | Geometry / path to verify | Precision / format to verify | Compatibility sensitivity |
 |---|---|---|---|
-| MiniMax H3 FL2VA / Ref2VA | DiT D128, H56 no layout especializado, sequências de dezenas de milhares de tokens; VideoVAE D64 com H32 na especialização | BF16, INT8 ConvRot, precisão de VAE e áudio conforme checkpoint | Sinks/prefixo, token augmentation, RoPE parcial, produtor QKV segmentado e múltiplos segmentos; preservar áudio e VAE separadamente |
-| Wan 2.2 / Wan Animate | D128; self-attention e cross-attention distintas; especialização exata FP16 14B Turbo com contrato específico | FP16/BF16, FP8 ou INT8 conforme workflow | Nunca substituir cross-attention exata por Sol-Attn; validar RoPE 3D e condicionamento |
-| Qwen-Image / Edit | D128 e RMS-RoPE quando utilizados; prefix KV cache | BF16 e INT8; precisão do acumulador e LoRAs sensíveis | Overflow, fallback de lineares N-D, cache WDDM, qualidade de condicionamento; compartilhar quantização QKV apenas sob contrato compatível |
-| HunyuanVideo / 1.5 | Atenção e máscaras conforme variante; layout e sequência específicos | BF16/FP8 quando usados | Máscara ou causalidade não suportadas exigem rota semanticamente válida; não descartar máscaras para encaixar no kernel |
-| LTX-2 e variantes | Ramos áudio/vídeo e possíveis dimensões simbólicas | BF16/GGUF conforme artefato | FakeTensor, SymInts, graph breaks e suporte efetivo a `torch.compile`; preservar os dois ramos |
-| FLUX.1/2, Krea-2, Z-Image, SD3.5 | Atenção densa, lineares, normalização, VAE; D64/D128 quando aplicáveis | BF16/FP8/INT8/GGUF/SVDQ conforme checkpoint | LoRAs, stochastic rounding, despacho N-D e fidelidade de pesos packed; não generalizar precisões entre arquiteturas |
-| SeedVR2 / FlashVSR | Vídeo temporal, super-resolução, GroupNorm e padding | FP16/BF16 conforme checkpoint | Layout temporal, bordas, padding causal e contratos de normalização |
-| MiniMax Music 3 | Áudio longo e formas N-D; batching e RoPE a inventariar | INT8 DiT e precisão do text encoder conforme checkpoint | Integridade de despacho, continuidade e qualidade de áudio; não forçar quantização de encoders |
-| Text encoders e decode (Qwen3-VL/Qwen3.x e outros consumidores) | GQA quando aplicável, M pequeno em decode, contratos de visão D72 quando presentes | AWQ W4A16, W4A8 e BF16 conforme artefato | GQA não elegível ao Sol-Attn público; preservar rotas GEMV/dequant/GEMM, escalas, formatos packed e semântica de visão |
+| MiniMax H3 FL2VA / Ref2VA | D128 DiT, H56 in the specialized layout, sequences of tens of thousands of tokens; D64 VideoVAE with H32 in the specialization | BF16, INT8 ConvRot, VAE and audio precision according to checkpoint | Sinks/prefix, token augmentation, partial RoPE, chunked QKV producer, and multiple segments; preserve audio and VAE separately |
+| Wan 2.2 / Wan Animate | D128; distinct self-attention and cross-attention; exact FP16 14B Turbo specialization with specific contract | FP16/BF16, FP8, or INT8 according to workflow | Never replace exact cross-attention with Sol-Attn; validate 3D RoPE and conditioning |
+| Qwen-Image / Edit | D128 and RMS-RoPE where used; prefix KV cache | BF16 and INT8; sensitive accumulator precision and LoRAs | Overflow, N-D linear fallback, WDDM cache, conditioning quality; share QKV quantization only under a compatible contract |
+| HunyuanVideo / 1.5 | Attention and masks according to variant; specific layout and sequence | BF16/FP8 when used | Unsupported masking or causality requires a semantically valid path; do not discard masks to fit the kernel |
+| LTX-2 and variants | Audio/video branches and possible symbolic dimensions | BF16/GGUF according to artifact | FakeTensor, SymInts, graph breaks, and actual `torch.compile` support; preserve both branches |
+| FLUX.1/2, Krea-2, Z-Image, SD3.5 | Dense attention, linear layers, normalization, VAE; D64/D128 where applicable | BF16/FP8/INT8/GGUF/SVDQ according to checkpoint | LoRAs, stochastic rounding, N-D dispatch, and packed weight fidelity; do not generalize precision across architectures |
+| SeedVR2 / FlashVSR | Temporal video, super-resolution, GroupNorm, and padding | FP16/BF16 according to checkpoint | Temporal layout, boundaries, causal padding, and normalization contracts |
+| MiniMax Music 3 | Long audio and N-D shapes; batching and RoPE to inventory | INT8 DiT and text encoder precision according to checkpoint | Dispatch integrity, audio continuity and quality; do not force encoder quantization |
+| Text encoders and decode (Qwen3-VL/Qwen3.x and other consumers) | GQA where applicable, small M in decode, D72 vision contracts when present | AWQ W4A16, W4A8, and BF16 according to artifact | GQA ineligible for public Sol-Attn; preserve GEMV/dequant/GEMM paths, scales, packed formats, and vision semantics |
 
-As precisões e os requisitos variam por checkpoint e versão. Não fixar como fatos universais número de camadas, hidden size, quantidade de tokens de uma geração ou obrigatoriedade de FP32 em componentes de áudio sem evidência da configuração efetiva. A validação deve priorizar workflows já funcionais e contratos atingidos pelo patch. O primeiro ciclo pode validar H3 e canaries relevantes; a promoção geral exige cobertura representativa dos consumidores reais. Famílias sem ambiente disponível permanecem com status de aceitação pendente.
+Precisions and requirements vary by checkpoint and version. Do not establish layer count, hidden size, token count for a generation, or mandatory FP32 in audio components as universal facts without evidence of the actual configuration. Validation must prioritize already functional workflows and contracts affected by the patch. The first cycle may validate H3 and relevant canaries; general promotion requires representative coverage of actual consumers. Families without an available environment remain pending acceptance.
 
-### 12.3 Portões de qualidade
+### 12.3 Quality gates
 
-**Gate 1 — Build, packaging e ABI**
+**Gate 1 — Build, packaging, and ABI**
 
-- Compilar o target afetado e verificar a ausência de quebra em builds dos demais targets suportados, quando a infraestrutura permitir.
-- Validar nome, hash, ABI, dependências, símbolos e capability da companion wheel.
-- Preservar importação e chamadas de APIs antigas. Testar provider antigo com kernel novo nos contratos compatíveis.
-- Verificar que a instalação experimental não substitui inadvertidamente o PyTorch ou runtimes do ambiente funcional.
-- Registrar relatórios de compilação e diferenças de ISA/spill nos kernels modificados.
+- Compile the affected target and verify that builds for other supported targets are not broken, where infrastructure permits.
+- Validate the companion wheel's name, hash, ABI, dependencies, symbols, and capability.
+- Preserve imports and calls to old APIs. Test the old provider with the new kernel for compatible contracts.
+- Verify that the experimental installation does not inadvertently replace PyTorch or runtimes in the functional environment.
+- Record compilation reports and ISA/spill differences for modified kernels.
 
-**Gate 2 — Contrato e correção de implementação**
+**Gate 2 — Contract and implementation correctness**
 
-- Reutilizar testes upstream de API e correção; verificar schemas, shapes rejeitados e paths suportados.
-- Para custom ops relevantes, executar `torch.library.opcheck` e testes `torch.compile`/fake tensor/SymInts quando fizerem parte do contrato suportado. `opcheck` não substitui teste matemático de saída.
-- Comparar a variante com o v2 original sob os mesmos controles, usando oracle eager em shapes pequenos e outros testes de referência para shapes maiores.
-- Medir erro relativo L2, erro absoluto, NaN/Inf e invariantes de roteamento, sinks, tail e token augmentation. Definir tolerâncias por operador/dtype e critérios já adotados upstream; não copiar tolerâncias de outro algoritmo ou hardware como valor universal.
-- Comparar variantes all-exact com SDPA denso quando essa configuração for comprovadamente equivalente. Verificar o modo all-exact real da revisão; não presumir que um valor fixo de `tau` seja suficiente em todos os caminhos.
+- Reuse upstream API and correctness tests; verify schemas, rejected shapes, and supported paths.
+- For relevant custom ops, run `torch.library.opcheck` and `torch.compile`/fake tensor/SymInts tests when they form part of the supported contract. `opcheck` does not replace mathematical output testing.
+- Compare the variant with the original v2 under identical controls, using an eager oracle for small shapes and other reference tests for larger shapes.
+- Measure relative L2 error, absolute error, NaN/Inf, and routing, sink, tail, and token augmentation invariants. Define tolerances per operator/dtype and according to criteria already adopted upstream; do not copy tolerances from another algorithm or hardware as universal values.
+- Compare all-exact variants with dense SDPA when that configuration is demonstrably equivalent. Verify the actual all-exact mode of the revision; do not assume a fixed `tau` value is sufficient on every path.
 
-**Gate 3 — Desempenho, memória e estabilidade**
+**Gate 3 — Performance, memory, and stability**
 
-- Medir contra baseline b4 e, posteriormente, contra a melhor configuração aceita da mesma revisão.
-- Exigir ganho reproduzível no contrato alvo e ausência de regressões materiais nos contratos não alvo, considerando ruído de medição.
-- Comparar memória de pico, retenção, tráfego, latência de alocação, duração de despachos, estabilidade e eventos de driver.
-- Investigar mudanças relevantes de ISA/spill e performance; não exigir spill zero universalmente.
-- Não promover uma variante com novo hang, `DEVICE_LOST`, corrupção numérica ou vazamento de memória reproduzido.
+- Measure against baseline b4 and subsequently against the best accepted configuration of the same revision.
+- Require reproducible improvement for the target contract and absence of material regressions for non-target contracts, accounting for measurement noise.
+- Compare peak memory, retention, traffic, allocation latency, dispatch duration, stability, and driver events.
+- Investigate relevant changes in ISA/spill and performance; do not universally require zero spill.
+- Do not promote a variant with a reproduced new hang, `DEVICE_LOST`, numerical corruption, or memory leak.
 
-**Gate 4 — Qualidade perceptual, determinismo e aceitação end-to-end**
+**Gate 4 — Perceptual quality, determinism, and end-to-end acceptance**
 
-- Repetir workflows com checkpoint, seed, resolução, sampler e controles fixados.
-- Separar erro de implementação (mesmo algoritmo) de qualidade inerente à aproximação esparsa ou quantização.
-- Avaliar saídas perceptuais, coerência temporal e condicionamento; utilizar métricas como PSNR quando adequadas e calibradas para o modelo, sem limiar universal arbitrário.
-- Exigir identidade bit a bit somente quando o contrato de determinismo a especificar. Em outros casos, avaliar tolerância numérica, variabilidade e qualidade real.
-- Testar sequências curtas e longas, incluindo H3 em 124/243 frames quando disponíveis, múltiplos segmentos, repetição de gerações e liberação de cache.
-- Confirmar que o ganho do replay se reflete no tempo ou objetivo de memória/estabilidade do workflow real, e não apenas no tempo isolado do operador.
+- Repeat workflows with pinned checkpoint, seed, resolution, sampler, and controls.
+- Separate implementation error (same algorithm) from quality inherent in sparse approximation or quantization.
+- Evaluate perceptual outputs, temporal coherence, and conditioning; use metrics such as PSNR when appropriate and calibrated for the model, without arbitrary universal thresholds.
+- Require bitwise identity only when specified by the determinism contract. Otherwise, evaluate numerical tolerance, variability, and actual quality.
+- Test short and long sequences, including H3 at 124/243 frames when available, multiple segments, repeated generations, and cache release.
+- Confirm that replay improvements translate to the time or memory/stability objective of the actual workflow, not merely isolated operator time.
 
-### 12.4 Estrutura de CI
+### 12.4 CI structure
 
-| Nível | Frequência | Conteúdo |
+| Level | Frequency | Content |
 |---|---|---|
-| Estático e build | PR, conforme runners disponíveis | Compilação AOT, import, símbolos, schemas, metadata e policy codegen |
-| CPU/oracle | PR | Validação de contrato, rejeições, referência numérica em casos pequenos |
-| XPU correctness e canaries | Runner de hardware | A/B, dispatch, quantização, bordas de shape, concorrência e regressões selecionadas |
-| Aceitação de workflow | PR relevante e release | ComfyUI real, stress, memória, driver, qualidade perceptual e wall-clock |
+| Static and build | PR, subject to available runners | AOT compilation, imports, symbols, schemas, metadata, and policy codegen |
+| CPU/oracle | PR | Contract validation, rejections, numerical reference for small cases |
+| XPU correctness and canaries | Hardware runner | A/B, dispatch, quantization, shape boundaries, concurrency, and selected regressions |
+| Workflow acceptance | Relevant PR and release | Actual ComfyUI, stress, memory, driver, perceptual quality, and wall-clock time |
 
-Os gates devem utilizar evidências disponíveis; resultados faltantes não devem ser reportados como aprovação. Builds cruzados, SKU forçado ou ausência de falha em um único teste não substituem aceitação real de hardware.
+Gates must use available evidence; missing results must not be reported as passes. Cross-builds, forced SKU, or absence of failure in a single test do not replace actual hardware acceptance.
 
-## 13. Plano de implementação faseado
+## 13. Phased implementation plan
 
-| Fase | Entrega | Gate de conclusão |
+| Phase | Deliverable | Completion gate |
 |---|---|---|
-| 0 — Inventário | Mapa de código, diferenças fork/upstream, testes, capacidades e controles existentes | Identificar o que pode ser reutilizado; evitar duplicações |
-| 1 — Baseline | Artefatos b3 e b4 pinados, manifesto, smoke tests e comparação funcional | Baseline reproduzível e regressões/impedimentos documentados |
-| 2 — Diagnóstico | Profiling real de 243 frames, decomposição de tempo e captura de contratos | Gargalos predominantes identificados com evidência quantitativa |
-| 3 — Workbench v0 | Replay mínimo dos operadores do bucket predominante, A/B e correctness | Reproduzir isoladamente o comportamento relevante |
-| 4 — Tuning | Experimentos focados sobre controles existentes do manifesto Intel | Ganho mensurável ou limite dos controles documentado |
-| 5 — Engenharia | Patch de variante interna ou correção específica, se necessária | Superar a referência ajustada ou resolver problema reproduzido; rollback preservado |
-| 6 — Aceitação | Reintegração ComfyUI, stress e matriz de contratos afetados | Ganho real end-to-end, correção, estabilidade e compatibilidade dentro da cobertura |
-| 7 — Evolução | Expandir cobertura do Workbench, canaries e regressões entre versões | Reutilizar infraestrutura com custo de manutenção controlado |
+| 0 — Inventory | Code map, fork/upstream differences, tests, existing capabilities and controls | Identify reusable components; avoid duplication |
+| 1 — Baseline | Pinned b3 and b4 artifacts, manifest, smoke tests, and functional comparison | Reproducible baseline and documented regressions/blockers |
+| 2 — Diagnosis | Actual 243-frame profiling, time breakdown, and contract capture | Predominant bottlenecks identified with quantitative evidence |
+| 3 — Workbench v0 | Minimal replay of operators in the predominant bucket, A/B, and correctness | Reproduce relevant behavior in isolation |
+| 4 — Tuning | Focused experiments on existing Intel manifest controls | Measurable gain or documented control limitations |
+| 5 — Engineering | Internal variant patch or specific fix, if needed | Exceed tuned reference or resolve reproduced problem; preserve rollback |
+| 6 — Acceptance | ComfyUI reintegration, stress testing, and affected contract matrix | Actual end-to-end gain, correctness, stability, and compatibility within coverage |
+| 7 — Evolution | Expand Workbench coverage, canaries, and cross-version regression testing | Reuse infrastructure with controlled maintenance cost |
 
-As fases 0, 1 e 2 constituem um único ciclo operacional inicial: inventariar, reproduzir os baselines e coletar o primeiro perfil real. Os entregáveis e gates abaixo são itens de um checklist técnico, não exigem documentos ou aprovações separados. Manter somente os registros necessários para reprodução e rastreabilidade; a bancada v0 começa após esse diagnóstico.
+Phases 0, 1, and 2 constitute a single initial operational cycle: inventory, reproduce baselines, and collect the first actual profile. The deliverables and gates below are items in a technical checklist and do not require separate documents or approvals. Maintain only records necessary for reproduction and traceability; the v0 workbench begins after this diagnosis.
 
-### Fases 0 e 1 — Primeiras entregas
+### Phases 0 and 1 — Initial deliverables
 
-- Inventário de alterações existentes no fork e dependências de distribuição.
-- Registro dos testes/benchmarks upstream que serão utilizados.
-- Manifesto das duas revisões, hashes e procedimento reproduzível de build/instalação isolada. Instalar a wheel experimental b4 com `--no-deps` (e `--force-reinstall` apenas se necessário), após verificar as dependências, para preservar a instalação funcional do PyTorch XPU; manter o ambiente b3 e seu artefato disponíveis para rollback.
-- Resultado de aceitação funcional e comparação b3/b4.
+- Inventory of existing fork changes and distribution dependencies.
+- Record of upstream tests/benchmarks to be used.
+- Manifest of both revisions, hashes, and reproducible isolated build/installation procedure. Install the experimental b4 wheel with `--no-deps` (and `--force-reinstall` only if necessary), after verifying dependencies, to preserve the functional PyTorch XPU installation; keep the b3 environment and artifact available for rollback.
+- Functional acceptance result and b3/b4 comparison.
 
-Não haverá mudança de algoritmo, fusão, cache persistente, barreira de prefetch ou ajuste de defaults antes do baseline. Um problema de build ou correção que impeça a fase pode exigir uma intervenção mínima, isolada e explicitamente documentada; essa intervenção não deve ser misturada a otimizações.
+There will be no algorithm changes, fusion, persistent cache, prefetch barrier, or default adjustments before establishing the baseline. A build or correctness issue blocking the phase may require a minimal, isolated, explicitly documented intervention; this intervention must not be mixed with optimizations.
 
-### Fase 2 — Decisão sobre o bucket dominante
+### Phase 2 — Decision on the dominant bucket
 
-Gerar um relatório de profiling que inclua caminho crítico, tempos por categoria, dispatch, alocações, variabilidade e contratos de entrada. Se os dados não forem suficientes para atribuir o gargalo, realizar coleta direcionada adicional em vez de selecionar uma otimização por conveniência.
+Produce a profiling report including the critical path, times by category, dispatch, allocations, variability, and input contracts. If the data is insufficient to attribute the bottleneck, perform additional targeted collection rather than selecting an optimization for convenience.
 
-### Fases 3 e 4 — Reutilização e tuning
+### Phases 3 and 4 — Reuse and tuning
 
-Criar apenas os fixtures, runners e métricas ausentes para reproduzir o bucket escolhido. Aplicar os controles disponíveis da política upstream e comparar candidatos com o baseline imutável. Registrar builds e resultados descartados para evitar repetir experimentos.
+Create only the missing fixtures, runners, and metrics required to reproduce the selected bucket. Apply available upstream policy controls and compare candidates against the immutable baseline. Record builds and discarded results to avoid repeating experiments.
 
-### Fase 5 — Primeiro patch condicionado
+### Phase 5 — Conditional first patch
 
-Se o bucket dominante for prepare/route e a fusão for tecnicamente viável, a primeira intervenção candidata é a operação auxiliar `prepare_route` que combina `centroid_scores` e `pooled_routes`, mantendo os operadores originais e o forward atual. Sua implementação exata, nome, modo GRF e requisitos de workspace devem resultar do profiling e da leitura do código pinado.
+If the dominant bucket is prepare/route and fusion is technically feasible, the first candidate intervention is the auxiliary `prepare_route` operation combining `centroid_scores` and `pooled_routes`, retaining the original operators and current forward path. Its exact implementation, name, GRF mode, and workspace requirements must result from profiling and examination of the pinned code.
 
-Se o mainloop dominar, o primeiro patch deve atuar em tiling/chunking/prefetch ou outra causa comprovada. Se a maior oportunidade estiver em GEMMs, layouts, memória ou outra camada, seguir a matriz de decisão. A fusão de prepare/route não é requisito de projeto.
+If the mainloop dominates, the first patch should address tiling/chunking/prefetch or another demonstrated cause. If the greatest opportunity is in GEMMs, layouts, memory, or another layer, follow the decision matrix. Prepare/route fusion is not a project requirement.
 
-### Fases 6 e 7 — Promoção e evolução
+### Phases 6 and 7 — Promotion and evolution
 
 ```mermaid
 flowchart LR
-    A[Experimental opt-in] --> B[Replay e correctness]
-    B --> C[Hardware e workflow real]
-    C --> D[Regressões por contrato]
-    D --> E[Auto apenas para contrato aceito]
-    E --> F[Referência permanece disponível]
+    A[Experimental opt-in] --> B[Replay and correctness]
+    B --> C[Actual hardware and workflow]
+    C --> D[Contract-specific regressions]
+    D --> E[Auto only for accepted contracts]
+    E --> F[Reference remains available]
 ```
 
-No Windows, manter novas variantes opt-in até aprovação na matriz WDDM correspondente. Linux deve possuir evidência independente. O rollback deve permitir desativar a variante por configuração e reinstalar o artefato anterior quando necessário.
+On Windows, keep new variants opt-in until accepted in the corresponding WDDM matrix. Linux must have independent evidence. Rollback must allow disabling the variant through configuration and reinstalling the previous artifact when necessary.
 
-Revisões upstream futuras devem entrar como novos baselines fixados. Quando uma melhoria equivalente for incorporada pela Intel, preferir remover a divergência local após revalidação em vez de manter duas implementações redundantes.
+Future upstream revisions must be introduced as new pinned baselines. When Intel incorporates an equivalent improvement, prefer removing local divergence after revalidation rather than maintaining two redundant implementations.
 
-## 14. Entregáveis e definição de pronto
+## 14. Deliverables and definition of done
 
-| Entregável | Conteúdo mínimo |
+| Deliverable | Minimum content |
 |---|---|
-| Inventário técnico | Mapa de diferenças, componentes responsáveis, capacidades, testes e oportunidades de reutilização |
-| Manifesto de baseline | SHAs, hashes, ambiente, política, workflow e resultados b3/b4 |
-| Relatório de profiling | Timeline, buckets, caminho crítico, métricas de memória e decisão go/no-go |
-| Fixtures e replay | Contratos reais do bucket alvo e reprodução controlada |
-| Registro A/B | Configurações, build, inputs, métricas, erro, repetibilidade e decisão |
-| Patch candidato | Alteração localizada, justificativa, variante/flag, testes e rollback |
-| Relatório de aceitação | Workflows e contratos cobertos, plataformas testadas, limitações e ganho end-to-end |
-| Política promovida | Condições estáticas/dinâmicas de seleção e evidência de aceitação |
+| Technical inventory | Map of differences, responsible components, capabilities, tests, and reuse opportunities |
+| Baseline manifest | SHAs, hashes, environment, policy, workflow, and b3/b4 results |
+| Profiling report | Timeline, buckets, critical path, memory metrics, and go/no-go decision |
+| Fixtures and replay | Actual contracts of the target bucket and controlled reproduction |
+| A/B record | Configurations, build, inputs, metrics, error, repeatability, and decision |
+| Candidate patch | Localized change, rationale, variant/flag, tests, and rollback |
+| Acceptance report | Covered workflows and contracts, tested platforms, limitations, and end-to-end gain |
+| Promoted policy | Static/dynamic selection conditions and acceptance evidence |
 
-Uma intervenção será considerada pronta quando:
+An intervention will be considered done when it:
 
-- tiver causa ou oportunidade reproduzida e justificativa vinculada ao profiling;
-- preservar API pública, contratos e implementações de referência aplicáveis;
-- demonstrar melhoria no objetivo mensurado, considerando custo de memória, estabilidade e integração;
-- passar pelos gates pertinentes de correção e regressão;
-- possuir rollback operacional testado e status explícito das plataformas não validadas;
-- evitar divergência desnecessária do upstream e possuir documentação suficiente para reprodução.
+- has a reproduced cause or opportunity and a justification tied to profiling;
+- preserves applicable public APIs, contracts, and reference implementations;
+- demonstrates improvement in the measured objective, accounting for memory cost, stability, and integration;
+- passes applicable correctness and regression gates;
+- has tested operational rollback and explicit status for unvalidated platforms;
+- avoids unnecessary upstream divergence and has sufficient documentation for reproduction.
 
-O resultado experimental ainda é necessário para estabelecer o potencial de ganho, identificar o primeiro patch e escolher os parâmetros de hardware. O sucesso não será medido pela quantidade de kernels modificados, e sim pela melhoria reproduzível entregue aos workloads sem comprometer os contratos já funcionais.
+Experimental results are still required to establish the potential gains, identify the first patch, and select hardware parameters. Success will not be measured by the number of kernels modified, but by reproducible improvements delivered to workloads without compromising already functional contracts.
 
-## 15. Referências técnicas
+## 15. Technical references
 
-As referências apontam para código, documentação, artigos e relatos de campo relevantes. Páginas de `main` são móveis; registrar os SHAs usados na fase de inventário. Relatos externos não equivalem à validação do ambiente alvo.
+References point to relevant code, documentation, papers, and field reports. Pages on `main` are moving targets; record the SHAs used during the inventory phase. External reports do not constitute validation of the target environment.
 
-### Arquitetura, código e empacotamento
+### Architecture, code, and packaging
 
-- [Intel LLM Scaler — repositório oficial](https://github.com/intel/llm-scaler)
-- [Intel LLM Scaler — README do kernel: operadores, contratos e build](https://github.com/intel/llm-scaler/blob/main/omni/omni_xpu_kernel/README.md)
-- [Intel LLM Scaler — integração fina ComfyUI-OmniXPU](https://github.com/intel/llm-scaler/blob/main/omni/ComfyUI-OmniXPU/README.md)
-- [Intel LLM Scaler — setup e controles de compilação](https://github.com/intel/llm-scaler/blob/main/omni/omni_xpu_kernel/setup.py)
+- [Intel LLM Scaler — official repository](https://github.com/intel/llm-scaler)
+- [Intel LLM Scaler — kernel README: operators, contracts, and build](https://github.com/intel/llm-scaler/blob/main/omni/omni_xpu_kernel/README.md)
+- [Intel LLM Scaler — thin ComfyUI-OmniXPU integration](https://github.com/intel/llm-scaler/blob/main/omni/ComfyUI-OmniXPU/README.md)
+- [Intel LLM Scaler — setup and compilation controls](https://github.com/intel/llm-scaler/blob/main/omni/omni_xpu_kernel/setup.py)
 - [Intel LLM Scaler — Omni README](https://github.com/intel/llm-scaler/blob/main/omni/README.md)
-- [Intel LLM Scaler — integração ComfyUI](https://github.com/intel/llm-scaler/blob/main/omni/docs/COMFYUI.md)
+- [Intel LLM Scaler — ComfyUI integration](https://github.com/intel/llm-scaler/blob/main/omni/docs/COMFYUI.md)
 - [Xiangyu — comfy-kitchen-xpu](https://github.com/xiangyuT/comfy-kitchen-xpu)
-- [Xiangyu — empacotamento da companion wheel omni_xpu_kernel](https://github.com/xiangyuT/comfy-kitchen-xpu/blob/main/packaging/omni_xpu_kernel/README.md)
+- [Xiangyu — omni_xpu_kernel companion wheel packaging](https://github.com/xiangyuT/comfy-kitchen-xpu/blob/main/packaging/omni_xpu_kernel/README.md)
 - [Xiangyu — comfy-aimdo-xpu](https://github.com/xiangyuT/comfy-aimdo-xpu)
 - [Comfy Kitchen](https://github.com/Comfy-Org/comfy-kitchen)
 - [ComfyUI](https://github.com/Comfy-Org/ComfyUI)
 - [Intel SYCL-TLA](https://github.com/intel/sycl-tla)
-- [SYCL-TLA — build com suporte SYCL](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/build/building_with_sycl_support.md)
-- [Intel OmniXPU — índice de pull requests](https://github.com/intel/llm-scaler/pulls)
+- [SYCL-TLA — building with SYCL support](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/build/building_with_sycl_support.md)
+- [Intel OmniXPU — pull request index](https://github.com/intel/llm-scaler/pulls)
 
-### Atenção, hardware e precisão
+### Attention, hardware, and precision
 
 - [Sol-Attn: Accelerating Video Generation Inference via On-the-Fly Sparsification](https://cspaper.org/openprint/20260728.0004v1.pdf)
-- [Comfy Kitchen — implementação CUDA Sol-Attn](https://github.com/Comfy-Org/comfy-kitchen/blob/main/comfy_kitchen/backends/cuda/sage_attention/sol_attn.cu)
-- [Intel Arc Pro B70 — especificações oficiais](https://www.intel.com/content/www/us/en/products/sku/245797/intel-arc-pro-b70-graphics/specifications.html)
-- [Intel — arquitetura Arc Pro B-Series](https://dgpu-docs.intel.com/overview/architecture/gpu-architecture.html)
-- [Intel oneAPI — arquitetura Xe GPU](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/intel-xe-gpu-architecture.html)
-- [Intel oneAPI — mapeamento de threads e ocupação](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/thread-mapping-and-gpu-occupancy.html)
-- [Intel LLVM — extensão experimental de tamanho GRF](https://github.com/intel/llvm/blob/sycl/sycl/doc/extensions/experimental/sycl_ext_intel_grf_size.asciidoc)
-- [MiniMax H3 — configuração do Transformer](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/ce18b0e8462a05d7dbf960e3e3a3517570f20b07/transformer/config.json)
+- [Comfy Kitchen — Sol-Attn CUDA implementation](https://github.com/Comfy-Org/comfy-kitchen/blob/main/comfy_kitchen/backends/cuda/sage_attention/sol_attn.cu)
+- [Intel Arc Pro B70 — official specifications](https://www.intel.com/content/www/us/en/products/sku/245797/intel-arc-pro-b70-graphics/specifications.html)
+- [Intel — Arc Pro B-Series architecture](https://dgpu-docs.intel.com/overview/architecture/gpu-architecture.html)
+- [Intel oneAPI — Xe GPU architecture](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/intel-xe-gpu-architecture.html)
+- [Intel oneAPI — thread mapping and occupancy](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/thread-mapping-and-gpu-occupancy.html)
+- [Intel LLVM — experimental GRF size extension](https://github.com/intel/llvm/blob/sycl/sycl/doc/extensions/experimental/sycl_ext_intel_grf_size.asciidoc)
+- [MiniMax H3 — Transformer configuration](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/ce18b0e8462a05d7dbf960e3e3a3517570f20b07/transformer/config.json)
 
-### PyTorch, compilação e profiling
+### PyTorch, compilation, and profiling
 
-- [PyTorch — MemPool XPU](https://docs.pytorch.org/docs/stable/generated/torch.xpu.memory.MemPool.html)
+- [PyTorch — XPU MemPool](https://docs.pytorch.org/docs/stable/generated/torch.xpu.memory.MemPool.html)
 - [PyTorch — LibTorch Stable ABI](https://docs.pytorch.org/docs/stable/notes/libtorch_stable_abi.html)
-- [PyTorch — custom C++ operators e opcheck](https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html)
+- [PyTorch — custom C++ operators and opcheck](https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html)
 - [PyTorch — torch.library](https://docs.pytorch.org/docs/stable/library.html)
 - [PyTorch — XPU graph](https://docs.pytorch.org/docs/stable/generated/torch.xpu.graph.html)
 - [PyTorch 2.15 — release blog](https://pytorch.org/blog/pytorch-2-15-release-blog/)
 - [Intel — Ahead-of-Time Compilation](https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2026-2/ahead-of-time-compilation.html)
 - [Intel VTune — GPU Offload](https://www.intel.com/content/www/us/en/docs/vtune-profiler/user-guide/2026-0/gpu-offload-analysis.html)
-- [Intel VTune — notas de versão](https://www.intel.com/content/www/us/en/developer/articles/release-notes/vtune-profiler/current.html)
+- [Intel VTune — release notes](https://www.intel.com/content/www/us/en/developer/articles/release-notes/vtune-profiler/current.html)
 - [Microsoft — WDDM Timeout Detection and Recovery](https://learn.microsoft.com/windows-hardware/drivers/display/timeout-detection-and-recovery)
 - [Linux kernel — Xe Execution Queue](https://docs.kernel.org/gpu/xe/xe_exec_queue.html)
 - [Intel PTI — unitrace](https://github.com/intel/pti-gpu/blob/master/tools/unitrace/README.md)
 - [Intel PTI #77 — logging](https://github.com/intel/pti-gpu/issues/77)
-- [Intel PTI #81 — hang no Windows/BMG](https://github.com/intel/pti-gpu/issues/81)
+- [Intel PTI #81 — Windows/BMG hang](https://github.com/intel/pti-gpu/issues/81)
 
-### Incidentes e experimentos externos
+### Incidents and external experiments
 
-- [Intel LLM Scaler #730 — B70, memória, prefetch e driver](https://github.com/intel/llm-scaler/issues/730)
-- [Intel LLVM #22240 — regressão de register spilling](https://github.com/intel/llvm/issues/22240)
-- [vLLM #61300 — relatos de correção e runtime/compilador](https://github.com/vllm-project/vllm/issues/61300)
-- [IGCIT #1487 — B70, cooperative matrix Vulkan e TDR](https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1487)
-- [ComfyUI #15536 — cópia de V e memória](https://github.com/Comfy-Org/ComfyUI/issues/15536)
-- [ComfyUI #16463 — prefix cache e WDDM Shared Memory](https://github.com/Comfy-Org/ComfyUI/issues/16463)
-- [igerry/comfyui-b70-xpu — experimentos comunitários de otimização](https://github.com/igerry/comfyui-b70-xpu)
-- [horvay/b70-minimax-h3 — implementação independente e medições Linux](https://github.com/horvay/b70-minimax-h3)
-- [Blackwood416/omni-xpu-kernel — releases comunitários e targets adicionais](https://github.com/Blackwood416/omni-xpu-kernel/releases)
-- [Blackwood416/ComfyUI-OmniXPU — integração comunitária](https://github.com/Blackwood416/ComfyUI-OmniXPU)
-- [quzopl/ComfyUI-SolAttn-H3 — experimentos CUDA de atenção esparsa](https://github.com/quzopl/ComfyUI-SolAttn-H3)
-- [r-vage/ComfyUI-sol-attn — alternativas de implementação](https://github.com/r-vage/ComfyUI-sol-attn)
-- [Saganaki22/ComfyUI-sol-attn — experimentos de quantização de atenção](https://github.com/Saganaki22/ComfyUI-sol-attn)
+- [Intel LLM Scaler #730 — B70, memory, prefetch, and driver](https://github.com/intel/llm-scaler/issues/730)
+- [Intel LLVM #22240 — register spilling regression](https://github.com/intel/llvm/issues/22240)
+- [vLLM #61300 — correctness and runtime/compiler reports](https://github.com/vllm-project/vllm/issues/61300)
+- [IGCIT #1487 — B70, Vulkan cooperative matrix, and TDR](https://github.com/IGCIT/Intel-GPU-Community-Issue-Tracker-IGCIT/issues/1487)
+- [ComfyUI #15536 — V copy and memory](https://github.com/Comfy-Org/ComfyUI/issues/15536)
+- [ComfyUI #16463 — prefix cache and WDDM Shared Memory](https://github.com/Comfy-Org/ComfyUI/issues/16463)
+- [igerry/comfyui-b70-xpu — community optimization experiments](https://github.com/igerry/comfyui-b70-xpu)
+- [horvay/b70-minimax-h3 — independent implementation and Linux measurements](https://github.com/horvay/b70-minimax-h3)
+- [Blackwood416/omni-xpu-kernel — community releases and additional targets](https://github.com/Blackwood416/omni-xpu-kernel/releases)
+- [Blackwood416/ComfyUI-OmniXPU — community integration](https://github.com/Blackwood416/ComfyUI-OmniXPU)
+- [quzopl/ComfyUI-SolAttn-H3 — CUDA sparse attention experiments](https://github.com/quzopl/ComfyUI-SolAttn-H3)
+- [r-vage/ComfyUI-sol-attn — alternative implementations](https://github.com/r-vage/ComfyUI-sol-attn)
+- [Saganaki22/ComfyUI-sol-attn — attention quantization experiments](https://github.com/Saganaki22/ComfyUI-sol-attn)
